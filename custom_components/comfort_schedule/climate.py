@@ -307,6 +307,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
                 "compare": self._runtime_view(c.runtime.compare()),
             },
             "health_rules": {
+                "warnings": c.health_warnings,
                 "heat_minutes": c.heat_minutes,
                 "min_progress": c.min_progress,
                 "wrong_way": c.wrong_way,

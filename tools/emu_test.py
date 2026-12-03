@@ -388,9 +388,9 @@ async def run():
 
 
 # --- Health: "not heating / not cooling" warnings, driven through the real controller.
-async def health_make(temp=68, sp=70):
+async def health_make(temp=68, sp=70, options=None):
     hass = Hass(["off", "heat", "cool"])
-    entry = types.SimpleNamespace(entry_id="h1", title="Test", options={"deadband": 3},
+    entry = types.SimpleNamespace(entry_id="h1", title="Test", options={"deadband": 3, **(options or {})},
         data={"climate_entity": SRC, "initial_schedule": [[{"start": 0, "heat": sp, "cool": 76, "label": "Home"}] for _ in range(7)]})
     c = controller_mod.ComfortController(hass, entry); hass.controller = c
     sent = []
@@ -432,14 +432,15 @@ async def run_health():
     health_step(hass, c, 6, current_temperature=68); health_step(hass, c, 14, current_temperature=69); health_step(hass, c, 10, current_temperature=70)
     check("health: 1° dip at 6 min, back by 20 min, no alerts", sent == [], sent)
 
-    hass, c, sent = await health_cool(75)
-    health_step(hass, c, 15, current_temperature=76); health_step(hass, c, 10)
+    # Outside the band: room 2° over the set point (76) and drifting further.
+    hass, c, sent = await health_cool(78)
+    health_step(hass, c, 15, current_temperature=79); health_step(hass, c, 10)
     check("health: AC 1° warmer, still after 10 more min: no wrong_way yet", c.health.problem is None, c.health.problem)
     health_step(hass, c, 1)
     check("health: ...and wrong_way once it lasts longer than 10 min", c.health.problem == "wrong_way" and len(sent) == 1, sent)
 
     # Documented: AC holding a hot room flat this long is flagged.
-    hass, c, sent = await health_cool(77)
+    hass, c, sent = await health_cool(78)
     health_step(hass, c, 70)
     check("health: AC flat 70 min raises no_progress", c.health.problem == "no_progress", sent)
 
@@ -456,10 +457,48 @@ async def run_health():
     health_step(hass, c, 30, current_temperature=70)
     check("health: idle with the room at the set point clears it", c.health.problem is None, c.health.problem)
 
-    hass, c, sent = await health_make(69.5)
+    hass, c, sent = await health_make(68.5)
     hass.set_source(hvac_action="heating"); health_step(hass, c, 50); health_step(hass, c, 5, hvac_action="idle")
-    hass.set_source(hvac_action="heating"); health_step(hass, c, 8, current_temperature=70.0); health_step(hass, c, 5, hvac_action="idle")
-    check("health: next run reaches the set point with +0.5, cleared", c.health.problem is None and sent[-1].endswith("back to normal"), sent)
+    check("health: 1.5° short of the set point, flat 50 min raises", c.health.problem == "no_progress", sent)
+    hass.set_source(hvac_action="heating"); health_step(hass, c, 8, current_temperature=69.0); health_step(hass, c, 5, hvac_action="idle")
+    check("health: next run ends at the edge of the band (69.0), still flagged", c.health.problem == "no_progress" and len(sent) == 1, sent)
+    health_step(hass, c, 0, current_temperature=69.5); health_step(hass, c, 10)
+    check("health: ...cleared once the room is within half the band (69.5)", c.health.problem is None and sent[-1].endswith("back to normal"), sent)
+
+    # Inside the band the room is as good as there: a dip there is never wrong_way.
+    hass, c, sent = await health_make(70)
+    hass.set_source(hvac_action="heating"); health_step(hass, c, 5, current_temperature=69); health_step(hass, c, 40)
+    check("health: wrong-way dip inside the band for 40 min, never raised", c.health.problem is None and sent == [], sent)
+    health_step(hass, c, 0, current_temperature=68); health_step(hass, c, 1)
+    check("health: ...flagged at once when it drifts out of the band", c.health.problem == "wrong_way", c.health.problem)
+
+    # A room wiggling across the edge of the band gives one notification, not a pair per minute.
+    hass, c, sent = await health_make(68.9)
+    hass.set_source(hvac_action="heating")
+    for _ in range(30):
+        health_step(hass, c, 1, current_temperature=69.0); health_step(hass, c, 1, current_temperature=68.9)
+    check("health: wiggle across the band edge, one notification", len(sent) == 1 and c.health.problem == "no_progress", sent)
+
+    # Variable-speed heat pumps run for hours holding the room just short of the set point.
+    hass, c, sent = await health_make(69.2)
+    hass.set_source(hvac_action="heating"); health_step(hass, c, 360)
+    check("health: heating 6 h flat 0.8° under the set point, no alerts", c.health.problem is None and sent == [], sent)
+    health_step(hass, c, 0, current_temperature=68.9); health_step(hass, c, 1)
+    check("health: ...but drifting more than 1° away raises", c.health.problem == "no_progress", c.health.problem)
+    hass, c, sent = await health_cool(76.8)
+    health_step(hass, c, 240)
+    check("health: AC 4 h flat 0.8° over the set point, no alerts", c.health.problem is None and sent == [], sent)
+
+    # Health warnings turned off: runs are tracked, never warned about.
+    ISSUES.pop("hvac_problem_h1", None)  # left open by an earlier check on the same entry id
+    hass, c, sent = await health_make(68, options={"health_warnings": False})
+    hass.set_source(hvac_action="heating"); health_step(hass, c, 120)
+    check("health off: heating 2 h flat, no warning", c.health.problem is None and sent == [] and "hvac_problem_h1" not in ISSUES, sent)
+    check("health off: the run is still tracked", c.health.run_minutes() == 120 and c.health.action == "heating", c.health.as_dict())
+    hass, c, sent = await health_cool(75)
+    c.entry.options = {**c.entry.options, "health_warnings": False}
+    health_step(hass, c, 15, current_temperature=77); health_step(hass, c, 20)
+    check("health off: the wrong way isn't warned about either", c.health.problem is None and sent == [], sent)
 
     hass, c, sent = await health_make(68)
     hass.set_source(hvac_action="heating"); health_step(hass, c, 50)
@@ -666,6 +705,16 @@ async def run_features():
     c._check_trend()
     at(2026, 10, 9, 0, 0, 1); c._midnight(None)
     check("no runs for two weeks: the warning clears at midnight", "hvac_slowdown_f7_heat" not in ISSUES and not c.trend, c.trend)
+    at(2026, 9, 24, 12)
+    hass, c, sent = await feature_make(entry_id="f7b")
+    now = CLOCK["now"]
+    c.learning.samples = samples(range(20, 30), 4.0, 40) + samples(range(0, 10), 2.5, 40)
+    c._check_trend()
+    c.entry.options = {**c.entry.options, "health_warnings": False}
+    c._check_trend()
+    check("health warnings off: an open slowdown warning clears", "hvac_slowdown_f7b_heat" not in ISSUES and not c.trend and len(sent) == 1, (c.trend, sent))
+    c._check_trend()
+    check("...and a slowdown isn't raised while they're off", "hvac_slowdown_f7b_heat" not in ISSUES and not c.trend and len(sent) == 1, (c.trend, sent))
 
     # Suggestions from repeated manual changes (Wed, Thu, Fri).
     hass, c, _ = await feature_make(entry_id="f8")
@@ -1109,4 +1158,208 @@ async def run_features():
     corrections = [call for call in hass.calls if call[0] == "set_hvac_mode"]
     check("heat-only safety uses supported Off when Heat is unavailable",
           hass.states_map[SRC].state == "off" and len(corrections) == 1, (hass.states_map[SRC].state, corrections))
+
+
+    # Paused schedule: virtual Off then On puts the thermostat's set point back.
+    at(2026, 9, 23, 12)
+    hass, c, _ = await feature_make(heat_only, modes=("heat",), entry_id="b3")
+    await c.async_pause(); await settle(hass)
+    hass.set_source(temperature=70); await settle(hass)  # set at the wall while paused: no hold
+    await c.async_set_mode("off"); await settle(hass)
+    check("paused, virtual Off: the fallback isn't read back as the set point",
+          temp_of(hass) == 45 and c.setpoints()[0] == 70, (temp_of(hass), c.setpoints()))
+    advance(60); c._resync(None); await settle(hass)
+    await c.async_set_mode("heat"); await settle(hass)
+    c._resync(None); await settle(hass)
+    check("paused, virtual Off then On: back to 70, not the fallback",
+          not c.virtual_off and temp_of(hass) == 70 and c.setpoints()[0] == 70, (temp_of(hass), c.setpoints()))
+    await c.async_set_mode("off"); await settle(hass)
+    c.entry.options.pop("off_fallback_temperature")
+    c._resync(None); await settle(hass)
+    check("paused, fallback removed during virtual Off: back to 70",
+          not c.virtual_off and temp_of(hass) == 70, (c.virtual_off, temp_of(hass)))
+
+    # A stale remembered set point (72 from an earlier pause) isn't what On goes back to: the schedule's 68 is.
+    hass, c, _ = await feature_make(heat_only, modes=("heat",), entry_id="b3b")
+    c._manual = (72.0, 76.0)
+    await c.async_set_mode("off"); await settle(hass)
+    await c.async_pause(); await settle(hass)
+    await c.async_set_mode("heat"); await settle(hass)
+    c._resync(None); await settle(hass)
+    check("virtual Off with the schedule active, paused meanwhile: On goes back to 68, not a stale 72",
+          not c.virtual_off and temp_of(hass) == 68, (c.virtual_off, temp_of(hass)))
+
+    # Virtual Off runs the device in Heat; that must not become the mode to return to.
+    hass, c, _ = await feature_make({"off_fallback_temperature": 45}, modes=("heat", "cool"), entry_id="b4")
+    await c.async_set_mode("cool"); await settle(hass)
+    await c.async_set_mode("off"); await settle(hass)
+    check("virtual Off keeps Cool as the last active mode",
+          c.virtual_off and hass.states_map[SRC].state == "heat" and c.last_active_mode == "cool", c.last_active_mode)
+    saved_off = c._data_to_save()
+    async def stored_off(): return saved_off
+    c._store.async_load = stored_off; await c.async_load(); c.async_start(); await settle(hass)
+    check("a restart in virtual Off keeps Cool as the last active mode", c.virtual_off and c.last_active_mode == "cool", c.last_active_mode)
+    await c.async_set_mode("cool"); await settle(hass)
+    check("...and Cool is picked up again once it's on", not c.virtual_off and c.last_active_mode == "cool")
+
+    # Heat-only: modes kept from when cooling was on don't make an unchanged block fail.
+    retained = [{"start": 0, "heat": 62, "cool": 76, "label": "Sleep", "mode": "cool"},
+                {"start": 360, "heat": 68, "cool": 76, "label": "Home", "mode": "heat_cool"}]
+    hass, c, _ = await feature_make({"cooling_enabled": False}, schedule=retained, modes=("heat",), entry_id="b5")
+    sug = {"id": "x", "kind": "setpoint", "days": "weekdays", "label": "Sleep", "side": "heat", "value": 64.0, "days_seen": 3}
+    c.current_suggestions = lambda: [sug]
+    try:
+        await c.async_apply_suggestion("x")
+        check("heat-only: applying a suggestion with retained Cool and Heat/Cool blocks works",
+              c.week[0][0].heat == 64 and (c.week[0][0].mode, c.week[0][1].mode) == ("cool", "heat_cool"),
+              [(p.heat, p.mode) for p in c.week[0]])
+    except ValueError as err:
+        check("heat-only: applying a suggestion with retained Cool and Heat/Cool blocks works", False, err)
+    shown = [{"start": 0, "heat": 60, "label": "Sleep", "mode": "off"}, {"start": 360, "heat": 68, "label": "Home", "mode": "heat"}]
+    try:
+        await c.async_set_schedule([shown] * 7)
+        check("heat-only: a card save echoing the shown modes works, retained modes stay",
+              c.week[0][0].heat == 60 and (c.week[0][0].mode, c.week[0][1].mode) == ("cool", "heat_cool"),
+              [(p.heat, p.mode) for p in c.week[0]])
+    except ValueError as err:
+        check("heat-only: a card save echoing the shown modes works, retained modes stay", False, err)
+    moved = [{"start": 0, "heat": 60, "label": "Sleep", "mode": "off"}, {"start": 420, "heat": 68, "label": "Home", "mode": "heat"}]
+    try:
+        await c.async_set_schedule([moved] * 7)
+        check("heat-only: a moved block keeps its retained mode", (c.week[0][1].start, c.week[0][1].mode) == (420, "heat_cool"),
+              [(p.start, p.mode) for p in c.week[0]])
+    except ValueError as err:
+        check("heat-only: a moved block keeps its retained mode", False, err)
+    newly = [{"start": 0, "heat": 60, "label": "Sleep", "mode": "off"}, {"start": 420, "heat": 68, "label": "Home", "mode": "cool"}]
+    try:
+        await c.async_set_schedule([newly] * 7)
+        check("heat-only: newly picking Cool on a block is still rejected", False)
+    except ValueError:
+        check("heat-only: newly picking Cool on a block is still rejected", True)
+    newly_off = [{"start": 0, "heat": 60, "label": "Sleep", "mode": "off"}, {"start": 420, "heat": 68, "label": "Home", "mode": "off"}]
+    try:
+        await c.async_set_schedule([newly_off] * 7)
+        check("heat-only: newly picking Off with no Off available is still rejected", False)
+    except ValueError:
+        check("heat-only: newly picking Off with no Off available is still rejected", True)
+
+    # Heat-only, virtual Off, then someone picks Cool at the wall: it stays Off.
+    hass, c, _ = await feature_make(heat_only, modes=("heat", "cool"), entry_id="b6")
+    await c.async_set_mode("off"); await settle(hass)
+    hass.set_source("cool"); await settle(hass)
+    advance(10); c._resync(None); await settle(hass)
+    check("heat-only safety from virtual Off stays in virtual Off",
+          c.virtual_off and hass.states_map[SRC].state == "heat" and temp_of(hass) == 45,
+          (c.virtual_off, hass.states_map[SRC].state, temp_of(hass)))
+
+    # A thermostat that rounds the fallback (45.5 shows as 46) isn't written to again and again.
+    hass, c, _ = await feature_make({"cooling_enabled": False, "off_fallback_temperature": 45.5}, modes=("heat",), entry_id="b7")
+    rounding_call = hass.services.async_call
+    async def rounds(domain, service, data, blocking=False, return_response=False):
+        if service == "set_temperature" and data.get("entity_id") == SRC:
+            data = {**data, "temperature": round(data["temperature"])}
+        return await rounding_call(domain, service, data, blocking, return_response)
+    hass.services.async_call = rounds
+    await c.async_set_mode("off"); await settle(hass)
+    hass.calls.clear()
+    for _ in range(12):
+        advance(10); c._resync(None); await settle(hass)
+    writes = [x for x in hass.calls if x[0] == "set_temperature"]
+    check("virtual Off doesn't resend the fallback to a thermostat that rounds it", c.virtual_off and not writes, writes)
+
+    # No early start while virtually Off, or for a block that turns the system Off.
+    at(2026, 9, 23, 5, 30)
+    wake = [{"start": 0, "heat": 62, "cool": 80, "label": "Sleep"}, {"start": 360, "heat": 70, "cool": 80, "label": "Wake"}]
+    hass, c, _ = await feature_make({**heat_only, "early_start_max": 60}, schedule=wake, modes=("heat",), entry_id="b8")
+    for _ in range(4): c.learning.add("heat", 30, 2.0, None)
+    hass.set_source(current_temperature=64); await settle(hass)
+    c._changeover_tick(None); await settle(hass)
+    check("early start: Wake starts early when heating", c.early_info() is not None and c.status() == "early", c.status())
+    await c.async_set_mode("off"); await settle(hass)
+    c._changeover_tick(None); await settle(hass)
+    check("early start: none while virtually Off", c.early_info() is None and temp_of(hass) == 45, (c.early_info(), temp_of(hass)))
+    for mode, early in (("heat", True), ("off", False)):
+        blocks = [wake[0], {**wake[1], "mode": mode}]
+        hass, c, _ = await feature_make({"early_start_max": 60}, schedule=blocks, entry_id="b8" + mode)
+        for _ in range(4): c.learning.add("heat", 30, 2.0, None)
+        hass.set_source(current_temperature=64); await settle(hass)
+        c._changeover_tick(None); await settle(hass)
+        check(f"early start: a {mode} block {'starts early' if early else 'never starts early, cooling on too'}",
+              (c.early_info() is not None) == early, c.early_info())
+
+    # A restart before the thermostat exists must not clamp the plan to the unit's defaults.
+    at(2026, 9, 23, 12)
+    wide = State("heat", {"hvac_modes": ["off", "heat", "cool"], "current_temperature": 70, "temperature": 60,
+                          "min_temp": 35, "max_temp": 100, "hvac_action": "idle"})
+    stretch = {"schedule": [[{"start": 0, "heat": 38, "cool": 98, "label": "Home"}] for _ in range(7)],
+               "hold": {"heat": 37, "cool": 99, "until": None, "started": None}}
+    hass, c, _ = await feature_make(entry_id="b9")
+    hass.states_map.pop(SRC)
+    async def stretched(): return stretch
+    c._store.async_load = stretched; await c.async_load()
+    check("load without the thermostat: plan and hold left unclamped",
+          (c.week[0][0].heat, c.week[0][0].cool) == (38, 98) and (c.hold.heat, c.hold.cool) == (37, 99),
+          ((c.week[0][0].heat, c.week[0][0].cool), c.hold))
+    hass.states_map[SRC] = wide
+    c._source_changed(Event({"old_state": None, "new_state": wide})); await settle(hass)
+    check("...and still intact once the thermostat appears with wide limits",
+          (c.week[0][0].heat, c.week[0][0].cool) == (38, 98) and (c.hold.heat, c.hold.cool) == (37, 99) and not c._limits_pending,
+          ((c.week[0][0].heat, c.week[0][0].cool), c.hold))
+    hass, c, _ = await feature_make(entry_id="b9b")
+    hass.states_map.pop(SRC)
+    c._store.async_load = stretched; await c.async_load()
+    narrow = State("heat", {**wide.attributes, "min_temp": 45, "max_temp": 90})
+    hass.states_map[SRC] = narrow
+    c._source_changed(Event({"old_state": State("unavailable", {}), "new_state": narrow})); await settle(hass)
+    check("the real limits clamp the plan once, when they arrive",
+          (c.week[0][0].heat, c.week[0][0].cool) == (45, 90) and (c.hold.heat, c.hold.cool) == (45, 90),
+          ((c.week[0][0].heat, c.week[0][0].cool), c.hold))
+    hass, c, _ = await feature_make(entry_id="b9c")
+    hass.states_map.pop(SRC)
+    c._store.async_load = stretched; await c.async_load()
+    hass.states_map[SRC] = wide; c.async_start(); await settle(hass)
+    check("a thermostat already there when we start: limits applied then, nothing clamped",
+          not c._limits_pending and (c.week[0][0].heat, c.week[0][0].cool) == (38, 98), (c._limits_pending, c.week[0][0].heat))
+
+    # Away across a restart when the presence entities load after us.
+    at(2026, 9, 23, 12)
+    pres_b11 = {"presence_entities": ["person.a", "person.b"], "away_heat": 62, "away_cool": 80, "away_delay": 10}
+    for name, data in (
+        ("away", {"away": True}),
+        ("countdown", {"left_at": (CLOCK["now"] - timedelta(minutes=12)).isoformat()}),
+    ):
+        hass, c, _ = await feature_make(pres_b11, states={"person.a": State("home", {}), "person.b": State("home", {})}, entry_id="b11" + name)
+        for e in ("person.a", "person.b"): hass.states_map.pop(e)
+        async def stored_presence(): return data
+        c._store.async_load = stored_presence; await c.async_load(); c._update_presence(starting=True); await settle(hass)
+        check(f"presence not loaded yet ({name}): not Away, nothing dropped", not c.away and c._presence_pending and c._away_unsub is None)
+        hass.states_map["person.a"] = State("not_home", {}); c._presence_changed(None); await settle(hass)
+        check(f"...then the {name} carries on once an entity reports", c.away and not c._presence_pending and temp_of(hass) == 62,
+              (c.away, c._presence_pending, temp_of(hass)))
+        # While waiting, a save keeps what was stored (a second restart inside the window).
+        hass, c, _ = await feature_make(pres_b11, states={"person.a": State("home", {}), "person.b": State("home", {})}, entry_id="b11s" + name)
+        for e in ("person.a", "person.b"): hass.states_map.pop(e)
+        c._store.async_load = stored_presence; await c.async_load(); c._update_presence(starting=True)
+        saved_p = c._data_to_save()
+        check(f"presence not loaded yet ({name}): a save keeps the stored away and left_at",
+              saved_p["away"] == data.get("away", False) and saved_p["left_at"] == data.get("left_at"), saved_p)
+    # A wait that never ends (no presence events) stops keeping the saved Away after the window.
+    hass, c, _ = await feature_make(pres_b11, states={"person.a": State("home", {}), "person.b": State("home", {})}, entry_id="b11stale")
+    for e in ("person.a", "person.b"): hass.states_map.pop(e)
+    stale = {"away": True, "left_at": (CLOCK["now"] - timedelta(minutes=30)).isoformat()}
+    async def stored_stale(): return stale
+    c._store.async_load = stored_stale; await c.async_load(); c._update_presence(starting=True)
+    advance(11)
+    saved_p = c._data_to_save()
+    check("presence still pending after the wait: a save no longer keeps a stale Away",
+          saved_p["away"] is False and saved_p["left_at"] is None, saved_p)
+    # A tracker that shows up after the wait is news, not where we left off: the usual delay applies.
+    hass, c, _ = await feature_make(pres_b11, states={"person.a": State("home", {}), "person.b": State("home", {})}, entry_id="b11late")
+    for e in ("person.a", "person.b"): hass.states_map.pop(e)
+    async def stored_away(): return {"away": True}
+    c._store.async_load = stored_away; await c.async_load(); c._update_presence(starting=True); await settle(hass)
+    advance(11)
+    hass.states_map["person.a"] = State("not_home", {}); c._presence_changed(None); await settle(hass)
+    check("a tracker reporting not_home after 11 min: normal delay, not an instant Away",
+          not c.away and c._away_unsub is not None and not c._presence_pending, (c.away, c._away_unsub, c._presence_pending))
     CLOCK["now"] = saved_now

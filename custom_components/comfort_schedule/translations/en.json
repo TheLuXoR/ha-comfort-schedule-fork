@@ -63,6 +63,7 @@
             "name": "HVAC health",
             "description": "When to warn about runs that don't work or are getting slower.",
             "data": {
+              "health_warnings": "Warn about HVAC problems",
               "heat_minutes": "Warn if heating this long without progress",
               "cool_minutes": "Warn if cooling this long without progress",
               "min_progress": "Progress that counts",
@@ -70,7 +71,8 @@
               "trend_drop": "Warn when runs get this much slower than they used to"
             },
             "data_description": {
-              "min_progress": "How far the temperature must move toward the set point during a run.",
+              "health_warnings": "Off: no warnings for runs without progress, the wrong way or getting slower. Runs are still tracked for runtime and learning. The filter reminder is separate.",
+              "min_progress": "How far the temperature must move toward the set point during a run. Within this of the set point also counts, for heat pumps that hold the room just short of it.",
               "wrong_way": "Checked from 10 minutes into a run, and it has to last more than 10 minutes.",
               "trend_drop": "Compares the last two weeks with the weeks before, in similar outdoor temperatures. 0 turns it off."
             }

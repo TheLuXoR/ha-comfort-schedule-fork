@@ -402,7 +402,7 @@
           this._popWidth = w;
           clearTimeout(this._popResizeTimer);
           this._popResizeTimer = setTimeout(() => {
-            if (this._pop && !this._drag && !this._gripping) this._render();
+            if (this._pop && !this._drag && !this._gripping) this._softRender();
           }, 60);
         });
         this._popResize.observe(this);
@@ -457,8 +457,15 @@
       // ha-card is a Lit element that renders its <slot> asynchronously; until then nothing
       // inside it has a layout box and every measurement reads 0,0. Measure once it's drawn.
       const place = () => {
+        if (!pop.isConnected) return; // another draw replaced it
         const anchor = this._pop && this.shadowRoot.querySelector(this._pop.key);
-        if (!anchor || !pop.isConnected) return;
+        if (!anchor) {
+          // What it hangs from is gone (say the mode went Off): don't leave it hidden, where it
+          // would also keep the card's timer from redrawing.
+          pop.remove();
+          this._dropPop();
+          return;
+        }
         const a = anchor.getBoundingClientRect();
         const c = card.getBoundingClientRect();
         const w = pop.offsetWidth, h = pop.offsetHeight;
@@ -475,7 +482,7 @@
         }
       };
       // updateComplete resolves once Lit has put the <slot> in place; measuring then forces layout.
-      Promise.resolve(card.updateComplete).then(place);
+      return Promise.resolve(card.updateComplete).then(place);
     }
 
     setConfig(config) {
@@ -492,9 +499,11 @@
       const st = this._config ? hass.states[this._config.entity] : undefined;
       if (first || st !== this._st) {
         this._st = st;
-        if (this._pop && !this._pop.form && this._pop.ctx !== this._popContext(st)) this._dropPop();
+        // A set point stepper stays: its own change is what moves the context (the hold it
+        // starts), and its text is refreshed on every draw.
+        if (this._pop && !this._pop.form && !this._pop.key.startsWith(".tc.") && this._pop.ctx !== this._popContext(st)) this._dropPop();
         // A form in the popup would lose what's being typed; it redraws when it closes.
-        if (!this._pop?.form) this._render();
+        if (!this._pop?.form) this._softRender();
       }
     }
 
@@ -517,16 +526,24 @@
       return { columns: 12, min_columns: 6 };
     }
 
+    // Never rejects (click handlers don't catch). Resolves to whether the call worked; a
+    // failure is already toasted, so callers only need the answer to say "done".
     _call(domain, service, data = {}) {
       return this._hass
         .callService(domain, service, { entity_id: this._config.entity, ...data })
-        .catch((err) => this._toast(err?.message || String(err)));
+        .then(() => true, (err) => { this._toast(err?.message || String(err)); return false; });
+    }
+
+    // A redraw nobody asked for (hass update, timers). Cards that have a form override it to
+    // hold back while the user is typing; everything the user does redraws straight away.
+    _softRender() {
+      this._render();
     }
 
     _toast(msg) {
       this._msg = msg || "";
       clearTimeout(this._msgTimer);
-      if (msg) this._msgTimer = setTimeout(() => { this._msg = ""; this._render(); }, 4000);
+      if (msg) this._msgTimer = setTimeout(() => { this._msg = ""; this._softRender(); }, 4000);
       this._render();
     }
 
@@ -536,6 +553,7 @@
     // shorter, and the dashboard's scroll position jumps (e.g. to the top while editing).
     _paint(css, body) {
       const root = this.shadowRoot;
+      const focus = this._focusSnapshot();
       const tpl = document.createElement("template");
       tpl.innerHTML = body.trim();
       const next = tpl.content.firstElementChild;
@@ -551,7 +569,41 @@
         for (const { name, value } of [...next.attributes]) if (card.getAttribute(name) !== value) card.setAttribute(name, value);
         card.replaceChildren(...next.childNodes);
       }
-      if (this._pop) this._placePop();
+      const placed = this._pop ? this._placePop() : null;
+      if (focus) this._restoreFocus(focus, placed);
+    }
+
+    // What has the keyboard focus, to put it back after a redraw (which replaces every node).
+    // Only things of ours: with no focus in the card there's nothing to keep, and focus
+    // elsewhere on the page is never taken. Sliders have no data-action; they use _refocus.
+    _focusSnapshot() {
+      const el = this.shadowRoot.activeElement;
+      if (!el) return null;
+      const attrs = [...el.attributes].filter((x) => x.name.startsWith("data-") || x.name === "name");
+      if (!attrs.some((x) => x.name === "data-action" || x.name === "name")) return null;
+      let sel = null;
+      try {
+        if (typeof el.selectionStart === "number") sel = [el.selectionStart, el.selectionEnd, el.selectionDirection];
+      } catch (_err) { /* number and date inputs have no selection */ }
+      const query = el.localName + attrs.map((x) => `[${CSS.escape(x.name)}="${CSS.escape(x.value)}"]`).join("");
+      return { query, inPop: !!el.closest(".pop"), sel };
+    }
+
+    // `after` is the popup's placement: its nodes are hidden until then, and hidden things
+    // can't take focus. Whatever took focus in the meantime (a menu's first item, another
+    // control, the page) keeps it.
+    _restoreFocus(focus, after) {
+      const card = this.shadowRoot.querySelector("ha-card");
+      Promise.resolve(after || (card && card.updateComplete)).then(() => {
+        const active = document.activeElement;
+        if (this.shadowRoot.activeElement || (active && active !== document.body)) return;
+        const el = [...this.shadowRoot.querySelectorAll(focus.query)].find((x) => !!x.closest(".pop") === focus.inPop);
+        if (!el) return;
+        el.focus({ preventScroll: true });
+        try {
+          if (focus.sel) el.setSelectionRange(...focus.sel);
+        } catch (_err) { /* no selection on this input */ }
+      });
     }
 
     // Focus something in the freshly painted card. Like measuring, this has to wait for
@@ -897,6 +949,8 @@
     .rtrow .v { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--ha-font-size-m, 14px); white-space: nowrap; --mdc-icon-size: 18px; }
     .rtrow .v ha-icon { color: var(--tc); flex: none; }
     .rtrow .cmpx { text-align: right; font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted); line-height: 1.3; white-space: normal; }
+    /* Arrow, percentage and "heating" on one centred line (the arrow's box would otherwise set the baseline). */
+    .rtrow .cmpl { display: flex; justify-content: flex-end; align-items: center; white-space: pre; }
     .rtrow .tot { display: grid; gap: 2px; justify-items: end; }
     .rtrow .tot .v { font-size: var(--ha-font-size-s, 13px); --mdc-icon-size: 15px; }
     .spark { display: flex; align-items: stretch; gap: 4px; height: 34px; min-width: 0; }
@@ -1184,13 +1238,20 @@
       return items;
     }
 
+    // What the form's "From" shows when it's built: the vacation's start, or a new one's, but
+    // never in the past (a running vacation shows the next minute, which moves on).
+    _vacFrom(a) {
+      const v = a.vacation;
+      const start = v ? new Date(v.start) : new Date(Math.ceil(Date.now() / 9e5) * 9e5);
+      return start < Date.now() ? new Date(Math.ceil(Date.now() / 6e4) * 6e4) : start;
+    }
+
     // From/until and the set points while away. Kept in the popup until saved or closed.
     _vacForm(a, draft) {
       const v = a.vacation;
       const cooling = a.cooling_enabled !== false;
       const f = this._hass?.config?.unit_system?.temperature === "°C";
-      let start = v ? new Date(v.start) : new Date(Math.ceil(Date.now() / 9e5) * 9e5);
-      if (start < Date.now()) start = new Date(Math.ceil(Date.now() / 6e4) * 6e4);
+      const start = this._vacFrom(a);
       const end = v ? new Date(v.end) : new Date(start.getTime() + 3 * 864e5);
       const heat = v ? v.heat : f ? 16 : 60;
       const cool = v ? v.cool : f ? 28 : 82;
@@ -1231,7 +1292,7 @@
       }
       const data = { end: end.toISOString(), heat, ...(cooling ? { cool } : {}) };
       const running = a.vacation && new Date(a.vacation.start) <= Date.now();
-      if (running && val("start") === form.dataset.start) {
+      if (running && val("start") === this._pop?.start) {
         // "From" shows the next minute for a vacation that's already on; left as it was, it keeps its real start.
         data.start = a.vacation.start;
       } else if (!Number.isNaN(start.getTime()) && start > Date.now()) data.start = start.toISOString();
@@ -1369,7 +1430,10 @@
       // Range bar: a fixed scale so the numbers stay put; only widen (by whole ticks) when a
       // set point or the room temperature falls outside it.
       const [tick, baseLo, baseHi] = unit === "°C" ? [2, 16, 28] : [5, 60, 80];
-      const vals = [heat, cool, cur].filter((v) => v !== null);
+      // Without a cool set point (heating only, or the entity is unavailable) there's no cool
+      // value to fit; `cool` above is only a stand-in the guard needs.
+      const coolKnown = cooling && num(a.cool_setpoint) !== null;
+      const vals = [heat, coolKnown ? cool : null, cur].filter((v) => v !== null);
       const lo = Math.min(baseLo, ...vals.map((v) => Math.floor(v / tick) * tick));
       const hi = Math.max(baseHi, ...vals.map((v) => Math.ceil(v / tick) * tick));
       const pct = (t) => Math.max(0, Math.min(100, ((t - lo) / (hi - lo)) * 100));
@@ -1558,7 +1622,8 @@
         case "tstep": {
           const side = el.dataset.side;
           const v = this._pending ? this._pending[side] : num(a[`${side}_setpoint`]);
-          return this._togglePop(`.tc.${side} .tval`, this._stepperHtml(side, v));
+          // The button, not the plain value that replaces it when the side stops being used.
+          return this._togglePop(`.tc.${side} button.tval`, this._stepperHtml(side, v));
         }
         case "rt-day": {
           const k = Number(el.dataset.k);
@@ -1611,7 +1676,12 @@
           // Replaces the menu in the same spot.
           this._dropPop();
           this._togglePop(".until", this._vacForm(a));
-          if (this._pop) this._pop.form = true;
+          if (this._pop) {
+            this._pop.form = true;
+            // The form's own "From" moves on a minute at a time for a running vacation. Keep the
+            // value it opened with, to tell later whether the user touched it.
+            this._pop.start = localInput(this._vacFrom(a));
+          }
           this._focusAfterPaint(".pop input[name=end]");
           return undefined;
         case "vac-close":
@@ -1639,7 +1709,7 @@
       const extraChanged = (this._extraStates || []).some((st, i) => st !== extra[i]) || (!this._extraStates && extra.some(Boolean));
       this._extraStates = extra;
       super.hass = hass;
-      if (extraChanged && this.stateObj) this._render();
+      if (extraChanged && this.stateObj && !this._pop?.form) this._render();
     }
 
     // Keep the progress bar moving while nothing else changes; skip while a dropdown is open.
@@ -1707,7 +1777,7 @@
         const until = d === "indefinite" ? null
           : /^\d+$/.test(String(d)) ? new Date(Date.now() + Number(d) * 60e3).toISOString()
           : a.next_change;
-        hold = { heat: this._pending.heat, cool: this._pending.cool, until, started: new Date().toISOString() };
+        hold = { heat: this._pending.heat, cool: a.cooling_enabled === false ? undefined : this._pending.cool, until, started: new Date().toISOString() };
       }
       this._holdNow = hold; // for the hold-length menu
       if (hold) {
@@ -1883,7 +1953,7 @@
         // A percentage only means something with a real week before to compare with (tracked,
         // and not zero). Until then, show the 7-day total instead.
         change = c.complete !== false && c[`prev_${main}`] > 0
-          ? `<span class="cmpx">vs the 7 days before<br>${runtimeChange(c[main], c[`prev_${main}`])}${which}</span>`
+          ? `<span class="cmpx">vs the 7 days before<span class="cmpl">${runtimeChange(c[main], c[`prev_${main}`])}${which}</span></span>`
           : `<span class="cmpx">last 7 days<br>${fmtDur(c[main])}${which}</span>`;
       }
       const open = this._pop && this._pop.key === ".rtrow";
@@ -1938,6 +2008,7 @@
     _send() {
       const p = this._pending;
       if (!p) return;
+      const sent = p;
       const now = this.stateObj.attributes;
       const cooling = now.cooling_enabled !== false;
       if (p.heat === num(now.heat_setpoint) && (!cooling || p.cool === num(now.cool_setpoint))) {
@@ -1954,8 +2025,9 @@
       else if (mode === "heat") call = this._call("climate", "set_temperature", { temperature: p.heat });
       else if (mode === "cool") call = this._call("climate", "set_temperature", { temperature: p.cool });
       else call = this._call(DOMAIN, "set_hold", { heat: p.heat, cool: p.cool });
+      // Taps made while this was in flight are a newer _pending; they get their own send.
       call.finally(() => {
-        this._pending = null;
+        if (this._pending === sent) this._pending = null;
         this._render();
       });
     }
@@ -2122,11 +2194,60 @@
       this.shadowRoot.addEventListener("input", (e) => {
         if (e.target.dataset?.action === "label") this._labelTyped(e.target);
       });
-      // Clicking Save straight from the label field: keep the focus there, or the field's
-      // change event redraws the card under the pointer and the click is lost.
-      this.shadowRoot.addEventListener("mousedown", (e) => {
-        if (e.target.closest('[data-action="save"]') && this.shadowRoot.activeElement?.dataset?.action === "label") e.preventDefault();
+      // Is a pointer down inside the card? A redraw between pressing and releasing replaces the
+      // button under it, and the click is lost. (The label field's change event fires at
+      // mousedown, so it's the usual cause; its redraw waits, see _flush.)
+      this._pressing = false;
+      this._release = () => {
+        this._pressing = false;
+        if (this._dirty) setTimeout(() => this._flush(), 0); // after the click's own action, which redraws
+      };
+      this.shadowRoot.addEventListener("pointerdown", () => { this._pressing = true; });
+      // Typing in the editor is over once focus leaves it; redraw what was held back.
+      this.shadowRoot.addEventListener("focusout", () => {
+        if (this._dirty) setTimeout(() => this._flush(), 0); // let the focus land first
       });
+    }
+
+    connectedCallback() {
+      super.connectedCallback?.();
+      window.addEventListener("pointerup", this._release);
+      window.addEventListener("pointercancel", this._release);
+      // The time pill and "now" lines move on their own. Not while dragging, or with a popup or
+      // an unsaved draft open.
+      clearInterval(this._tick);
+      this._tick = setInterval(() => {
+        if (this.stateObj && !this._gripping && !this._pop && !this._draft) this._softRender();
+      }, 60000);
+    }
+
+    disconnectedCallback() {
+      super.disconnectedCallback();
+      clearInterval(this._tick);
+      window.removeEventListener("pointerup", this._release);
+      window.removeEventListener("pointercancel", this._release);
+      this._pressing = false;
+    }
+
+    // The user is typing in, or choosing from, a field of the editor.
+    _typing() {
+      const el = this.shadowRoot.activeElement;
+      return !!el && (el.tagName === "INPUT" || el.tagName === "SELECT") && !!el.closest(".editor");
+    }
+
+    // A redraw nobody asked for (hass update, toast expiry, resize, the timer) would replace the
+    // field being typed in (losing its caret, or closing an open dropdown). It waits, to be
+    // drawn once focus leaves the editor.
+    _softRender() {
+      if (this._typing()) this._dirty = true;
+      else this._render();
+    }
+
+    // Draw what was held back. `forced` (the label was just entered) draws even while the
+    // field still has focus, as Enter leaves it there.
+    _flush(forced = false) {
+      if (!this._dirty || this._pressing || (!forced && this._typing())) return;
+      this._render();
     }
 
     _labelTyped(el) {
@@ -2231,7 +2352,8 @@
       return { db: a.cooling_enabled === false ? 0 : num(a.deadband) ?? 3, lo: num(a.min_temp) ?? 40, hi: num(a.max_temp) ?? 95 };
     }
 
-    _edit(fn, msg = "") {
+    // `defer`: apply it but leave the redraw to _flush (the label, see _pressing).
+    _edit(fn, msg = "", defer = false) {
       const before = this._draftKey();
       if (!this._draft) this._draft = JSON.parse(JSON.stringify(this.stateObj.attributes.schedule || []));
       fn(this._draft);
@@ -2241,6 +2363,14 @@
       if (after === this._savedKey()) {
         this._draft = null;
         this._draftColors = null;
+      }
+      if (defer) {
+        this._msg = "";
+        clearTimeout(this._msgTimer);
+        this._dirty = true;
+        // With a pointer down this waits for the click, whose own action redraws.
+        if (!this._pressing) setTimeout(() => this._flush(true), 0);
+        return;
       }
       // Say what happened only if something did.
       this._toast(after === before ? "" : msg);
@@ -2267,6 +2397,7 @@
 
     _render() {
       if (this._missing() || this._gripping) return; // don't replace the grip mid-drag
+      this._dirty = false;
       const hass = this._hass;
       const week = this._week();
       if (week.length !== 7) {
@@ -2367,6 +2498,10 @@
       const customColor = this._labelColors()[p.label] || "";
       const modeChoices = ["off", "heat", "cool", "heat_cool"].filter((m) => (a.hvac_modes || []).includes(m));
       const fanModes = a.fan_modes || [];
+      // A mode or fan the block keeps that the thermostat doesn't offer (any more) still shows,
+      // instead of the select quietly reading "Use current".
+      const unoffered = (v, offered, label) =>
+        v && !offered.includes(v) ? `<option value="${esc(v)}" selected>${esc(`${label || v} (not available)`)}</option>` : "";
 
       const editor = `<div class="editor">
         <div class="ehead">
@@ -2382,10 +2517,12 @@
           <label class="field">Mode when this starts<select data-action="pmode">
             <option value="" ${p.mode ? "" : "selected"}>Use current</option>
             ${modeChoices.map((m) => `<option value="${m}" ${p.mode === m ? "selected" : ""}>${MODE_LABELS[m]}</option>`).join("")}
+            ${unoffered(p.mode, modeChoices, MODE_LABELS[p.mode])}
           </select></label>
           <label class="field">Fan when this starts<select data-action="pfan" ${fanModes.length ? "" : "disabled"}>
             <option value="" ${p.fan ? "" : "selected"}>Use current</option>
             ${fanModes.map((f) => `<option value="${esc(f)}" ${p.fan === f ? "selected" : ""}>${esc(fanInfo(f, fanModes).label)}</option>`).join("")}
+            ${unoffered(p.fan, fanModes, p.fan && fanInfo(p.fan, [...fanModes, p.fan]).label)}
           </select></label>
           <div class="temp heat">
             <div class="lab"><ha-icon icon="mdi:fire"></ha-icon>Heat to</div>
@@ -2494,7 +2631,7 @@
         }, "");
       switch (action) {
         case "sug-apply":
-          return this._call(DOMAIN, "apply_suggestion", { id: el.dataset.id }).then(() => this._toast("Schedule updated"));
+          return this._call(DOMAIN, "apply_suggestion", { id: el.dataset.id }).then((ok) => { if (ok) this._toast("Schedule updated"); });
         case "sug-dismiss":
           return this._call(DOMAIN, "dismiss_suggestion", { id: el.dataset.id });
         case "info": {
@@ -2543,7 +2680,7 @@
           return this._edit((w) => { w[d][i].fan = el.value || null; });
         case "label": {
           const value = el.value.trim().slice(0, 40) || "Period";
-          return this._edit((w) => { w[d][i].label = value; });
+          return this._edit((w) => { w[d][i].label = value; }, "", true);
         }
         case "split":
           return this._edit((w) => {
@@ -2747,7 +2884,8 @@
       const src = this._hass.states[a.source_entity];
       const changed = src && src.last_updated !== this._srcUpdated;
       const age = Date.now() - (this._fetchedAt || 0);
-      if (!this._hist || age > 5 * 60e3 || (changed && age > 60e3)) {
+      // After a failed load there's no _hist: wait before asking again instead of retrying on every update.
+      if ((!this._hist && age > 30e3) || age > 5 * 60e3 || (changed && age > 60e3)) {
         this._srcUpdated = src?.last_updated;
         this._fetch(a.source_entity);
       }
@@ -2772,7 +2910,7 @@
     _onAction(action, el, e) {
       if (action === "probe") return this._probe(e);
       if (action === "filter") {
-        return this._call(DOMAIN, "filter_changed").then(() => this._toast("Filter count started over"));
+        return this._call(DOMAIN, "filter_changed").then((ok) => { if (ok) this._toast("Filter count started over"); });
       }
       if (action !== "hours") return;
       const hours = Number(el.dataset.h);
@@ -3065,12 +3203,15 @@
       // The run comes first; with nothing wrong with it, an open slowdown or filter warning
       // still keeps the strip from saying all is well.
       const slowKinds = Object.keys((a.learning || {}).slowdown || {});
+      const warningsOff = rules.warnings === false;
       const notice = health.problem ? "" : slowKinds.length ? "Getting slower" : (a.filter || {}).due ? "Filter due" : "";
       const lead = health.problem
         ? `<ha-icon icon="mdi:alert-circle-outline"></ha-icon>${health.problem === "wrong_way" ? "Wrong way" : "No progress"}`
         : notice
           ? `<ha-icon icon="mdi:alert-outline"></ha-icon>${notice}`
-          : `<ha-icon icon="mdi:check-circle-outline"></ha-icon>Normal`;
+          : warningsOff
+            ? `<ha-icon icon="mdi:bell-off-outline"></ha-icon>Not watching`
+            : `<ha-icon icon="mdi:check-circle-outline"></ha-icon>Normal`;
       let what;
       if (running) {
         const sign = progress !== null ? `${progress >= 0 ? "+" : ""}${progress}${unit} so far` : "";
@@ -3080,7 +3221,7 @@
       } else {
         what = "Idle";
       }
-      const limit = running ? `${health.action === "heating" ? rules.heat_minutes ?? 45 : rules.cool_minutes ?? 60} min limit` : "";
+      const limit = running && !warningsOff ? `${health.action === "heating" ? rules.heat_minutes ?? 45 : rules.cool_minutes ?? 60} min limit` : "";
       const choices = [...new Set([3, 12, 24, hours])].sort((m, n) => m - n);
 
       // Runs getting slower than they used to, in similar weather.
@@ -3125,9 +3266,11 @@
           ${slow.map((w) => `<div class="detail slow"><ha-icon icon="mdi:speedometer-slow"></ha-icon><span>${esc(w)}</span></div>`).join("")}
           ${filterRow}
           <div class="rules">
-            <div>${cooling ? `Warns after ${rules.heat_minutes ?? 45} min heating or ${rules.cool_minutes ?? 60} min cooling` : `Warns after ${rules.heat_minutes ?? 45} min heating`} with under ${rules.min_progress ?? 1}${esc(unit)} of progress,
-              or ${rules.wrong_way ?? 0.8}${esc(unit)} the wrong way for over 10 min.</div>
-            <div>${rules.notify_entity ? `Warnings go to ${esc(rules.notify_entity)} and Settings › Repairs.` : "Warnings appear under Settings › Repairs."}</div>
+            ${warningsOff
+              ? `<div>Health warnings are turned off in the integration's options. Runs are still shown and tracked.</div>`
+              : `<div>${cooling ? `Warns after ${rules.heat_minutes ?? 45} min heating or ${rules.cool_minutes ?? 60} min cooling` : `Warns after ${rules.heat_minutes ?? 45} min heating`} with under ${rules.min_progress ?? 1}${esc(unit)} of progress
+              (unless within that of the set point), or ${rules.wrong_way ?? 0.8}${esc(unit)} the wrong way for over 10 min.</div>
+            <div>${rules.notify_entity ? `Warnings go to ${esc(rules.notify_entity)} and Settings › Repairs.` : "Warnings appear under Settings › Repairs."}</div>`}
             ${rates.length ? `<div>Lately ${rates.join(", ")}.</div>` : ""}
           </div>
         </ha-card>`

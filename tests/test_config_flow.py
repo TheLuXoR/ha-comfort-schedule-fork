@@ -182,6 +182,22 @@ async def test_options_show_fallback_only_without_native_off(
     assert "off_fallback_temperature" in fields
 
 
+async def test_options_show_fallback_when_a_follower_has_no_off(
+    hass: HomeAssistant, thermostat: str
+) -> None:
+    hass.states.async_set("climate.upstairs", "heat", {"hvac_modes": ["heat"]})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE},
+        options={"follower_entities": ["climate.upstairs"]},
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    fields = {str(k): v for k, v in result["data_schema"].schema.items()}
+    assert "off_fallback_temperature" in fields
+
+
 async def test_options_preserve_hidden_fallback_with_native_off(
     hass: HomeAssistant, thermostat: str
 ) -> None:

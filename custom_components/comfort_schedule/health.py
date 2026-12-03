@@ -143,7 +143,9 @@ class HealthMonitor:
             self.paused_at = dt_util.utcnow()
 
         self._evaluate()
-        if self.action is None and self.problem and self._at_target(self.problem_action):
+        if self.action is None and self.problem and self._at_target(
+            self.problem_action, self._c.min_progress / 2
+        ):
             self._clear()
 
     @callback
@@ -152,21 +154,31 @@ class HealthMonitor:
             self._evaluate()
             self._c.async_notify_listeners()
 
-    def _at_target(self, action: str | None = None) -> bool:
-        """The room reached the set point for this run (so the run did its job)."""
+    def _at_target(self, action: str | None = None, near: float | None = None) -> bool:
+        """The room is at (or close to) the set point for this run, so the run is doing its job.
+
+        Within "progress that counts" of the set point counts: a variable-speed heat pump
+        can run for hours holding the room just short of it, which isn't a problem. A system
+        that has stopped working lets the room drift further away, and still gets flagged.
+
+        Raising uses the full band; clearing passes a narrower one, so a room sitting on the
+        edge of the band doesn't raise and clear a warning every other minute.
+        """
         action = action or self.action
         temp = self.last_temp
         if temp is None:
             return False
+        if near is None:
+            near = self._c.min_progress
         if action == HVACAction.HEATING:
-            return self.heat_target is not None and temp >= self.heat_target
+            return self.heat_target is not None and temp >= self.heat_target - near
         if action == HVACAction.COOLING:
-            return self.cool_target is not None and temp <= self.cool_target
+            return self.cool_target is not None and temp <= self.cool_target + near
         return False
 
     def _worked(self) -> bool:
         progress = self.progress()
-        return self._at_target() or (
+        return self._at_target(near=self._c.min_progress / 2) or (
             progress is not None and progress >= self._c.min_progress
         )
 
@@ -201,13 +213,17 @@ class HealthMonitor:
             if self._worked():
                 self._clear()
             return
+        if not self._c.health_warnings:
+            return  # runs are still tracked (runtime, learning), just never warned about
 
         now = dt_util.utcnow()
         if minutes >= WRONG_WAY_MIN_MINUTES and progress <= -self._c.wrong_way:
             # One sensor tick the wrong way is normal; it has to last.
             if self.wrong_since is None:
                 self.wrong_since = now
-            elif now - self.wrong_since > timedelta(minutes=WRONG_WAY_MIN_MINUTES):
+            elif now - self.wrong_since > timedelta(minutes=WRONG_WAY_MIN_MINUTES) and not self._at_target():
+                # Inside the band the room is as good as there; the timer keeps running so a
+                # room that drifts out of it after a long wrong-way spell is flagged at once.
                 self._raise(PROBLEM_WRONG_WAY, minutes, progress)
                 return
         else:

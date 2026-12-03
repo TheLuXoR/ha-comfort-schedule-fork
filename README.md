@@ -123,11 +123,12 @@ Add the integration once per thermostat, or put several thermostats on one sched
 |---|---|---|---|
 | | Send HVAC warnings to | none | Warnings also go to Repairs. |
 | | This system provides cooling | on | Turn off for a heating-only schedule and UI. |
-| | Off fallback temperature | none | Emulates Off on devices that only provide Heat. Shown only when the main thermostat has no native Off mode. |
+| | Off fallback temperature | none | Emulates Off on devices that only provide Heat. Shown when the main thermostat, or any other thermostat on the schedule, has no native Off mode. |
 | | Minimum gap between heat and cool | 3°F / 1.5°C | |
 | | Manual changes hold | until the next period | |
-| HVAC health | Warn if heating / cooling this long without progress | 45 / 60 min | |
-| | Progress that counts | 1°F / 0.5°C | |
+| HVAC health | Warn about HVAC problems | on | Off turns off all three warnings below. Runs are still tracked. |
+| | Warn if heating / cooling this long without progress | 45 / 60 min | |
+| | Progress that counts | 1°F / 0.5°C | Being within this of the set point counts too. |
 | | Warn if the temperature moves the wrong way by | 0.8°F / 0.4°C | |
 | | Warn when runs get this much slower | 25% | 0 turns it off. |
 | Heat/Cool | Switch once the room is this far past the other set point | 1°F / 0.5°C | Only when Comfort Schedule does the switching. |
@@ -206,10 +207,11 @@ data:
 - **Cold snap guard.** With a weather entity as the outdoor temperature and a cold snap temperature set, the hourly forecast is checked every 30 minutes. While the low in the next 24 hours is at or below it, each block's heat set point is kept within the cold snap setback (3°F by default) of the warmest heat set point of today and tomorrow: a 62°F night under a 70°F day becomes 67°F, so the house doesn't fall so far that the furnace can't catch up by morning. Holds, vacations and Away are left alone. The thermostat's `cold_snap` attribute shows the forecast low and whether it's on.
 - **More thermostats** get the same set points (plus their offset) and mode. Changes made on them directly are put back within 10 minutes. Health and runtime follow only the main thermostat.
 - **Health warnings** (all thresholds are in the options):
-  - *No progress:* heating 45 min or cooling 60 min with less than 1° of progress.
+  - *No progress:* heating 45 min or cooling 60 min with less than 1° of progress, while the room is more than 1° from the set point. Variable-speed heat pumps and mini-splits can run for hours holding the room just short of it; that isn't flagged.
   - *Wrong way:* 0.8° the wrong way for over 10 min.
   - *Getting slower:* runs over the last two weeks 25% slower than the 60 days before, in similar weather.
   - Each clears on its own when it's no longer true. On very hot days the AC can hold the room flat for an hour; raise the cooling time if that warns often.
+  - Turn **Warn about HVAC problems** off to stop all three, for example on a system that works fine but doesn't fit them. The filter reminder is separate.
 - **Filter:** one notification and a Repairs entry when it's due, until you press **Filter changed**.
 
 ## Add the cards
@@ -270,7 +272,7 @@ All of these are in each card's visual editor too.
 - **Cards didn't update?** Refresh the browser. In the companion app: **Settings › Companion app › Debugging › Reset frontend cache**.
 - **Set points keep changing back, or holds start on their own?** The thermostat's own schedule is still on.
 - **Heat/Cool switches too often or too late?** Adjust the changeover settings in the options.
-- **Health warnings you don't believe?** Raise the time or progress needed in the options.
+- **Health warnings you don't believe?** Raise the time or progress needed in the options, or turn **Warn about HVAC problems** off.
 - **Reporting a problem?** **Settings › Devices & services › Comfort Schedule › ⋮ › Download diagnostics**. Who is home, and whether anyone is, is left out.
 
 For a log of every write, add `custom_components.comfort_schedule: debug` under `logger: logs:` in `configuration.yaml`.

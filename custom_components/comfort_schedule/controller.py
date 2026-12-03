@@ -70,6 +70,7 @@ from .const import (
     CONF_FORCE_EMULATION,
     CONF_COOL_MINUTES,
     CONF_DEADBAND,
+    CONF_HEALTH_WARNINGS,
     CONF_HEAT_COST,
     CONF_HEAT_MINUTES,
     CONF_HOLD_DEFAULT,
@@ -128,6 +129,8 @@ _LOGGER = logging.getLogger(__name__)
 
 UNAVAILABLE = (STATE_UNAVAILABLE, STATE_UNKNOWN)
 HEX_COLOR = re.compile(r"#[0-9A-Fa-f]{6}")
+# How long after a restart to wait for the presence entities before giving up on where presence was.
+PRESENCE_WAIT = timedelta(minutes=10)
 
 
 def _check_numbers(heat: Any, cool: Any) -> tuple[float, float]:
@@ -261,6 +264,11 @@ class ComfortController:
         self._last_write: datetime | None = None
         self._repeats = 0
         self._manual: tuple[float, float] | None = None
+        # Load found no thermostat limits (it wasn't there yet): clamp once they are known.
+        self._limits_pending = False
+        # Presence entities had no state at startup: carry on where we were once one does.
+        self._presence_pending = False
+        self._presence_pending_since: datetime | None = None
         self._mode_target: str | None = None
         self._mode_write: datetime | None = None
         # One correction per continuous Cool/Heat-Cool episode in heat-only mode.
@@ -331,6 +339,11 @@ class ComfortController:
     @property
     def hold_default(self) -> str:
         return str(self._opt(CONF_HOLD_DEFAULT, DEFAULT_HOLD))
+
+    @property
+    def health_warnings(self) -> bool:
+        """Warn about runs that don't work or are getting slower (runs are still tracked when off)."""
+        return bool(self._opt(CONF_HEALTH_WARNINGS, True))
 
     @property
     def heat_minutes(self) -> int:
@@ -492,6 +505,14 @@ class ComfortController:
             return HVACMode.HEAT_COOL
         return state.state
 
+    def _limits_known(self) -> bool:
+        state = self.source_state()
+        return (
+            state is not None
+            and _as_float(state.attributes.get(ATTR_MIN_TEMP)) is not None
+            and _as_float(state.attributes.get(ATTR_MAX_TEMP)) is not None
+        )
+
     def limits(self) -> tuple[float, float]:
         state = self.source_state()
         low = _as_float(state.attributes.get(ATTR_MIN_TEMP)) if state else None
@@ -509,7 +530,11 @@ class ComfortController:
         self.suggestions.load(learned.get("suggestions"))
         data = await self._store.async_load() or {}
         raw_week = data.get("schedule") or self.entry.data.get(CONF_INITIAL_SCHEDULE)
-        low, high = self.limits()
+        # After a restart the thermostat may not exist yet, and limits() would fall back to
+        # the unit defaults and clamp a saved plan to them for good. Leave it unclamped
+        # (the deadband still applies) until the first state with real limits.
+        self._limits_pending = not self._limits_known()
+        low, high = (-math.inf, math.inf) if self._limits_pending else self.limits()
         week: Week | None = None
         if raw_week:
             try:
@@ -586,6 +611,25 @@ class ComfortController:
             self.hass.config_entries.async_update_entry(self.entry, data=new_data)
 
     @callback
+    def _apply_limits(self) -> None:
+        """The thermostat's real limits are known: clamp what load left alone, once."""
+        self._limits_pending = False
+        low, high = self.limits()
+        self.week, changed = normalize_week(self.week, self.deadband, low, high)
+        if self.hold is not None:
+            heat, cool = guard(self.hold.heat, self.hold.cool, None, self.deadband, low, high)
+            if (heat, cool) != (self.hold.heat, self.hold.cool):
+                self.hold.heat, self.hold.cool = heat, cool
+                changed = True
+        if self.vacation is not None:
+            heat, cool = guard(self.vacation["heat"], self.vacation["cool"], None, self.deadband, low, high)
+            if (heat, cool) != (self.vacation["heat"], self.vacation["cool"]):
+                self.vacation["heat"], self.vacation["cool"] = heat, cool
+                changed = True
+        if changed:
+            self._save()
+
+    @callback
     def async_start(self) -> None:
         self._unsubs.append(
             async_track_state_change_event(self.hass, [self.source], self._source_changed)
@@ -640,8 +684,11 @@ class ComfortController:
                 self.hass.async_create_task(
                     self._async_set_source_mode(HVACMode.HEAT_COOL), f"{DOMAIN} native heat_cool"
                 )
-            if state.state != HVACMode.OFF and not self.emulating:
+            if state.state != HVACMode.OFF and not self.emulating and not self.virtual_off:
+                # (Virtual Off runs the thermostat in Heat: that isn't the mode to come back to.)
                 self.last_active_mode = state.state
+        if self._limits_pending and self._limits_known():
+            self._apply_limits()
         self.health.async_start(state)
         # Remember which block is running; its mode/fan were applied when it started (or
         # someone has changed them since), so a restart mustn't re-apply them.
@@ -673,6 +720,13 @@ class ComfortController:
 
     @callback
     def _data_to_save(self) -> dict[str, Any]:
+        # Still waiting for the presence entities (and not for long): keep what was saved,
+        # for another restart. A wait that never ends mustn't keep a stale Away.
+        pending_fresh = (
+            self._presence_pending
+            and self._presence_pending_since is not None
+            and dt_util.utcnow() - self._presence_pending_since <= PRESENCE_WAIT
+        )
         return {
             "schedule": week_to_json(self.week),
             "schedule_enabled": self.schedule_enabled,
@@ -686,9 +740,9 @@ class ComfortController:
             "filter_offset": self.filter_offset,
             "filter_notified": self.filter_notified,
             "trend": self.trend,
-            "away": self.away,
+            "away": self.away or (pending_fresh and self._was_away),
             "away_enabled": self.away_enabled,
-            "left_at": self._left_at.isoformat() if self._left_at else None,
+            "left_at": left.isoformat() if (left := self._left_at or (self._saved_left_at if pending_fresh else None)) else None,
         }
 
     def vacation_dict(self) -> dict[str, Any] | None:
@@ -883,7 +937,8 @@ class ComfortController:
             period = self.active()[2]
             heat, cool = period.heat, period.cool
         state = self.source_state()
-        if state is not None:
+        # In virtual Off the thermostat shows the fallback, not what to go back to.
+        if state is not None and not self.virtual_off:
             attrs = state.attributes
             low = _as_float(attrs.get(ATTR_TARGET_TEMP_LOW))
             high = _as_float(attrs.get(ATTR_TARGET_TEMP_HIGH))
@@ -1043,15 +1098,25 @@ class ComfortController:
                     new_day.append(item)
                     continue
                 block = dict(item)
-                if block.get("mode") in (HVACMode.COOL, HVACMode.HEAT_COOL):
+                try:
+                    start = int(block.get("start", 0))
+                except (TypeError, ValueError):
+                    start = 0
+                mode = block.get("mode")
+                # A block keeping the mode it has isn't a new choice: the card and suggestions
+                # send back what we showed (Cool shows as Off, Heat/Cool as Heat). Put the stored
+                # mode back, so it isn't rejected for a mode that was retained from before.
+                stored = next((p for p in old_day if p.start == start), None) or next(
+                    (p for p in old_day if p.label == block.get("label") and self.effective_period_mode(p.mode) == mode),
+                    None,
+                )
+                if mode is not None and stored is not None and mode in (stored.mode, self.effective_period_mode(stored.mode)):
+                    block["mode"] = stored.mode
+                elif mode in (HVACMode.COOL, HVACMode.HEAT_COOL):
                     raise ValueError("Cooling modes are disabled for this Comfort Schedule")
-                if block.get("mode") == HVACMode.OFF and not self.off_available:
+                elif mode == HVACMode.OFF and not self.off_available:
                     raise ValueError("This thermostat has no Off mode; configure an Off fallback temperature first")
                 if "cool" not in block:
-                    try:
-                        start = int(block.get("start", 0))
-                    except (TypeError, ValueError):
-                        start = 0
                     retained = next((p.cool for p in old_day if p.start == start), None)
                     if retained is None and old_day:
                         retained = next((p.cool for p in reversed(old_day) if p.start <= start), old_day[0].cool)
@@ -1215,8 +1280,29 @@ class ComfortController:
     def _presence_changed(self, _event: Event[EventStateChangedData]) -> None:
         self._update_presence()
 
+    def _presence_known(self) -> bool:
+        """At least one presence entity has reported a state."""
+        return any(
+            (state := self.hass.states.get(entity_id)) is not None and state.state not in UNAVAILABLE
+            for entity_id in self.presence_entities
+        )
+
     @callback
     def _update_presence(self, starting: bool = False) -> None:
+        if self._presence_pending:
+            if self._presence_pending_since and dt_util.utcnow() - self._presence_pending_since > PRESENCE_WAIT:
+                # Too late to carry on where we were: a tracker coming up hours later is news.
+                self._presence_pending = False
+            elif self._presence_known():
+                starting, self._presence_pending = True, False
+            else:
+                return  # still waiting for the first one
+        elif starting and self.presence_entities and not self._presence_known():
+            # They often load after us, and no state counts as "no say", i.e. someone home.
+            # Wait for the first one rather than drop where presence was (and its saved time).
+            self._presence_pending = True
+            self._presence_pending_since = dt_util.utcnow()
+            return
         if not self.away_enabled or self.away_setpoints is None or self._someone_home():
             self._cancel_away_timer()
             if self.away:
@@ -1303,7 +1389,8 @@ class ComfortController:
             ir.async_delete_issue(self.hass, DOMAIN, f"hvac_slowdown_{self.entry.entry_id}_cool")
         for kind in kinds:
             issue = f"hvac_slowdown_{self.entry.entry_id}_{kind}"
-            found = self.learning.trend(kind, self.trend_drop)
+            # With health warnings off, any saved slowdown is dropped like one that went away.
+            found = self.learning.trend(kind, self.trend_drop) if self.health_warnings else None
             if found is None:
                 if self.trend.pop(kind, None) is not None:
                     ir.async_delete_issue(self.hass, DOMAIN, issue)
@@ -1365,12 +1452,12 @@ class ComfortController:
     def _early_target(self) -> tuple[Period | None, datetime | None]:
         """The block to start now, and when it's due, or (None, None)."""
         cap = self.early_start_max
-        if cap <= 0 or not self.schedule_enabled or self.hold or self.vacation_active() or self.away:
+        if cap <= 0 or not self.schedule_enabled or self.hold or self.vacation_active() or self.away or self.virtual_off:
             return None, None
         if (nxt := self.next_change()) is None:
             return None, None
         change_at, block = nxt
-        if not self.cooling_enabled and self.effective_period_mode(block.mode) == HVACMode.OFF:
+        if self.effective_period_mode(block.mode) == HVACMode.OFF:
             return None, None
         if self._early is not None and change_at == self._early_for:
             return block, change_at  # once started, stay started until the block begins
@@ -1400,7 +1487,8 @@ class ComfortController:
 
     @callback
     def note_mode(self, mode: str) -> None:
-        if mode not in UNAVAILABLE and mode != HVACMode.OFF:
+        # Virtual Off runs the thermostat in Heat; that isn't the mode to come back to.
+        if mode not in UNAVAILABLE and mode != HVACMode.OFF and not self.virtual_off:
             self.last_active_mode = mode
             self._save()
 
@@ -1415,6 +1503,7 @@ class ComfortController:
                 await self._async_set_source_mode(HVACMode.OFF)
                 await self._async_set_followers_off(self.off_fallback_temperature)
             elif self.off_fallback_temperature is not None:
+                self._thermostat_setpoints()  # remember what the thermostat has, before the fallback replaces it
                 self.virtual_off = True
                 await self._async_apply_virtual_off()
             else:
@@ -1424,6 +1513,9 @@ class ComfortController:
             self._save()
             self.async_notify_listeners()
             return
+        # Taken before virtual Off is cleared: after that a state change would read the
+        # fallback back from the device as the set points.
+        restore = self._thermostat_setpoints() if self.virtual_off else None
         self.virtual_off = False
         if mode == HVACMode.HEAT_COOL and not self.uses_native_heat_cool():
             if not self.can_emulate():
@@ -1436,15 +1528,27 @@ class ComfortController:
             self.emulating = False
             self.note_mode(mode)
             await self._async_set_source_mode(mode)
+        await self._async_leave_virtual_off(restore)
         self._save()
         self._request_write()
         self.async_notify_listeners()
+
+    async def _async_leave_virtual_off(self, restore: tuple[float, float] | None) -> None:
+        """Back from virtual Off with nothing planned (paused, no hold): put the set points back, once.
+
+        Nothing else writes then, and the thermostat would stay at the Off fallback. They are
+        remembered in memory only, so after a restart this falls back to the current block's.
+        """
+        if restore is not None and self.desired() is None:
+            await self._async_write_once(*restore)
 
     async def _async_apply_virtual_off(self, *, sync_followers: bool = True) -> None:
         """Keep devices without native Off in Heat at the configured frost target."""
         fallback = self.off_fallback_temperature
         if fallback is None:
+            restore = self._thermostat_setpoints() if self.virtual_off else None
             self.virtual_off = False
+            await self._async_leave_virtual_off(restore)
             self._save()
             self._request_write()
             return
@@ -1463,7 +1567,9 @@ class ComfortController:
                     {ATTR_ENTITY_ID: self.source, ATTR_HVAC_MODE: HVACMode.HEAT},
                     blocking=True,
                 )
-            if not _same(state.attributes.get(ATTR_TEMPERATURE), fallback):
+            reported = state.attributes.get(ATTR_TEMPERATURE)
+            # A thermostat that rounds (45.5 shows as 46) is at the fallback: don't resend forever.
+            if not (_same(reported, fallback) or _rounded(reported, fallback, state)):
                 await self._async_send(state, {ATTR_TEMPERATURE: fallback})
         if sync_followers:
             await self._async_set_followers_off(fallback)
@@ -1905,6 +2011,8 @@ class ComfortController:
         new = event.data["new_state"]
         if new is None:
             return
+        if self._limits_pending and self._limits_known():
+            self._apply_limits()
         self.health.update(new)
         was_running = self.runtime.running
         self.runtime.update(new, self.cooling_enabled)
@@ -1938,8 +2046,10 @@ class ComfortController:
                         new.state,
                         safe_mode,
                     )
+                    # From virtual Off, Heat is the fallback's own mode: stay Off, don't turn heating on.
                     self.hass.async_create_task(
-                        self.async_set_mode(safe_mode), f"{DOMAIN} heat-only safety"
+                        self._async_apply_virtual_off() if self.virtual_off else self.async_set_mode(safe_mode),
+                        f"{DOMAIN} heat-only safety",
                     )
             self.async_notify_listeners()
             return

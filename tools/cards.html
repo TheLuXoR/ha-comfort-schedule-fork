@@ -28,7 +28,8 @@
 <body class="dark">
 <div class="bar">
   <span>Theme <button data-theme="dark" class="on">Dark</button><button data-theme="light">Light</button></span>
-  <span>State <button data-state="follow" class="on">Following</button><button data-state="hold">Hold</button><button data-state="paused">Paused</button><button data-state="problem">Problem</button><button data-state="vacation">Vacation</button><button data-state="away">Away</button><button data-state="early">Early start</button><button data-state="slow">Slowdown</button></span>
+  <span>State <button data-state="follow" class="on">Following</button><button data-state="hold">Hold</button><button data-state="paused">Paused</button><button data-state="problem">Problem</button><button data-state="vacation">Vacation</button><button data-state="away">Away</button><button data-state="early">Early start</button><button data-state="slow">Slowdown</button><button data-state="heatonly">Heating only</button><button data-state="offblock">Off block, heat only</button></span>
+  <span>Fail <button data-fail="service">Service calls</button><button data-fail="ws">History</button></span>
 </div>
 <div id="errors"></div>
 <div class="grid">
@@ -176,10 +177,16 @@
       early_start: { label: 'Sleep (Phase 1)', starts: new Date(now + 35 * 60e3).toISOString() } },
     slow: { filter: { hours: 318, limit: 300, since: new Date(now - 60 * 864e5).toISOString().slice(0, 10), due: true },
       learning: { heat_rate: 2.4, cool_rate: 2.1, samples: 240, slowdown: { heat: { kind: 'heat', drop: 37, recent_rate: 2.4, baseline_rate: 3.8 } } } },
+    // Heating only: no cool set point or deadband, and the thermostat can't cool.
+    heatonly: { _state: 'heat', cooling_enabled: false, cool_setpoint: undefined, deadband: undefined, hvac_modes: ['off', 'heat'], hvac_action: 'idle' },
+    // Blocks keep a mode and fan the thermostat doesn't offer (Off, "Turbo"): the editor must still show them.
+    offblock: { _state: 'heat', hvac_modes: ['heat'], schedule: [0, 1, 2, 3, 4, 5, 6].map(() => wk().map((b) => (b.label === 'Away' ? { ...b, mode: 'off', fan: 'Turbo' } : b))) },
     problem: { health: { problem: 'no_progress', action: 'heating', run_minutes: 52, progress: 0.2, message: 'Heating for 52 min with only +0.2°F of change. Check the filter, the vents, and whether the furnace is actually running.', advice: 'Check the filter, the vents, and whether the furnace is actually running.' } },
   };
 
   const calls = [];
+  const fail = { service: false, ws: false }; // the Fail switches: calls and history requests that reject
+  let wsCalls = 0;
   const hass = {
     locale: { language: 'en-US', time_format: 'language' },
     config: { unit_system: { temperature: '°F' } },
@@ -192,12 +199,17 @@
       calls.push([d, s, data]);
       document.getElementById('calls').textContent = calls.map((c) => `${c[0]}.${c[1]} ${JSON.stringify(c[2])}`).join('\n');
       document.title = 'calls:' + calls.length;
-      return Promise.resolve();
+      return fail.service ? Promise.reject(new Error('Service call failed')) : Promise.resolve();
     },
-    callWS: async () => ({ 'climate.living_room_thermostat': hist, 'sensor.outdoor_temperature': outdoorHist }),
+    callWS: async () => {
+      wsCalls++;
+      if (fail.ws) throw new Error('History request failed');
+      return { 'climate.living_room_thermostat': hist, 'sensor.outdoor_temperature': outdoorHist };
+    },
   };
   const setState = (name) => {
-    hass.states = { ...hass.states, 'climate.living_room_comfort': { state: 'heat_cool', attributes: { ...base, ...variants[name] } } };
+    const { _state, ...attrs } = variants[name];
+    hass.states = { ...hass.states, 'climate.living_room_comfort': { state: _state || 'heat_cool', attributes: { ...base, ...attrs } } };
     Object.values(window.cards || {}).forEach((c) => { c.hass = { ...hass }; });
   };
 
@@ -211,6 +223,11 @@
   document.querySelector('.bar').addEventListener('click', (e) => {
     const b = e.target.closest('button');
     if (!b) return;
+    if (b.dataset.fail) {
+      fail[b.dataset.fail] = !fail[b.dataset.fail];
+      b.classList.toggle('on', fail[b.dataset.fail]);
+      return;
+    }
     b.parentElement.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
     if (b.dataset.theme) {
       // Like HA: the theme's colors plus hass.themes.darkMode.
@@ -234,6 +251,8 @@
     };
   });
   window.calls = calls;
+  window.fail = fail;
+  window.wsCount = () => wsCalls;
   window.setState = setState;
 </script>
 </body>
