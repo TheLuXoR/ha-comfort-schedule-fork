@@ -134,7 +134,7 @@
           "energy": {
             "name": "Weather, cost and filter",
             "data": {
-              "outdoor_entity": "Outdoor temperature",
+              "outdoor_entity": "Outdoor sensor or weather service",
               "filter_hours": "Filter reminder after this many hours of runtime",
               "heat_cost": "Cost per hour of heating",
               "cool_cost": "Cost per hour of cooling",
@@ -142,7 +142,7 @@
               "degree_day_base": "Degree-day base temperature"
             },
             "data_description": {
-              "outdoor_entity": "A temperature sensor or a weather entity. Used to compare runtime against the weather and for early start.",
+              "outdoor_entity": "Choose an outdoor sensor or weather service for runtime comparisons and early start. For heating control, choose a room sensor under More Thermostats and Sensors.",
               "filter_hours": "Heating plus cooling hours. 0 turns it off. Reset with the Filter changed button.",
               "heat_cost": "For the cost estimate on the runtime card. Roughly the furnace's gas use per hour times your rate.",
               "cool_cost": "Roughly the AC's kW times your electricity rate.",
@@ -166,17 +166,17 @@
             }
           },
           "thermostats": {
-            "name": "Thermostats",
-            "description": "Send a room temperature to the main thermostat or add followers.",
+            "name": "More Thermostats and Sensors",
+            "description": "Choose how the main thermostat measures room temperature and which other thermostats follow this schedule.",
             "data": {
-              "room_temperature_sensor": "Room temperature sensor",
-              "external_temperature_input": "External temperature input on the main thermostat",
-              "follower_entities": "Also set these thermostats"
+              "room_temperature_sensor": "Room sensor for temperature control",
+              "external_temperature_input": "Where to send the room temperature",
+              "follower_entities": "Other thermostats on this schedule"
             },
             "data_description": {
-              "room_temperature_sensor": "Optional. Select both fields to enable, clear both to disable.",
-              "external_temperature_input": "Only select the external measurement input, never a set point or calibration offset.",
-              "follower_entities": "They get the same set points and mode. After saving, you can give each one an offset. Health and runtime are tracked on the main thermostat only."
+              "room_temperature_sensor": "Choose a sensor in this room to send its readings to the main thermostat. Leave blank to use the thermostat’s own sensor.",
+              "external_temperature_input": "If you use a room sensor, select the main thermostat’s “External temperature” input. Avoid target temperature and calibration settings.",
+              "follower_entities": "These thermostats follow the same targets and mode. Each uses its own sensor. You can adjust their targets in the next step."
             }
           }
         },

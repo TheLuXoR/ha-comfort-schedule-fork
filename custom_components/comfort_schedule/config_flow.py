@@ -386,6 +386,20 @@ def flatten(user_input: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _external_input(hass, source: str) -> str | None:
+    """Only pair a unique measurement input on the scheduled device."""
+    registry = er.async_get(hass)
+    climate = registry.async_get(source)
+    if not climate or not climate.device_id:
+        return None
+    inputs = [
+        entity.entity_id
+        for entity in er.async_entries_for_device(registry, climate.device_id)
+        if entity.domain == "number" and entity.translation_key == "external_temperature"
+    ]
+    return inputs[0] if len(inputs) == 1 else None
+
+
 def valid_input(hass, source: str, target: str) -> bool:
     """Reject other devices and unrelated Shelly temperature controls."""
     registry = er.async_get(hass)
@@ -415,9 +429,12 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        auto_input = _external_input(self.hass, self.config_entry.data[CONF_CLIMATE])
         kept: dict[str, Any] = {}
         if user_input is not None:
             data = flatten(user_input)
+            if auto_input and data.get(CONF_ROOM_SENSOR) and not data.get(CONF_TRV_INPUT):
+                data[CONF_TRV_INPUT] = auto_input
             cooling = bool(data.get(CONF_COOLING_ENABLED, True))
             saved = self.config_entry.options
             shown_cooling = (
@@ -565,9 +582,11 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                         opt(CONF_ROOM_SENSOR): EntitySelector(
                             EntitySelectorConfig(domain="sensor", device_class="temperature")
                         ),
-                        opt(CONF_TRV_INPUT): EntitySelector(
-                            EntitySelectorConfig(domain="number", device_class="temperature")
-                        ),
+                        **({} if auto_input and opts.get(CONF_TRV_INPUT, auto_input) == auto_input else {
+                            opt(CONF_TRV_INPUT): EntitySelector(
+                                EntitySelectorConfig(domain="number", device_class="temperature")
+                            ),
+                        }),
                         opt(CONF_FOLLOWERS): EntitySelector(
                             EntitySelectorConfig(
                                 domain="climate",

@@ -489,3 +489,19 @@ async def test_external_temperature_device(hass: HomeAssistant) -> None:
             "number", "shelly", device + key, device_id=devices[device], translation_key=key
         )
         assert valid_input(hass, climate.entity_id, number.entity_id) is expected
+        if expected:
+            expected_input = number.entity_id
+
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=climate.entity_id, data={"climate_entity": climate.entity_id})
+    entry.add_to_hass(hass)
+    for enabled in (True, False):
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        section = result["data_schema"].schema["thermostats"]
+        assert "external_temperature_input" not in section.schema.schema
+        fields = {"room_temperature_sensor": "sensor.room"} if enabled else {}
+        result = await hass.config_entries.options.async_configure(result["flow_id"], _sections(thermostats=fields))
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        if enabled:
+            assert result["data"]["external_temperature_input"] == expected_input
+        else:
+            assert "external_temperature_input" not in result["data"]
