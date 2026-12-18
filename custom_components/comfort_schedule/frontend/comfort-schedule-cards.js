@@ -1479,6 +1479,12 @@
       const src = hass.states[a.source_entity];
       const title = this._config.name || a.friendly_name || this._config.entity;
       const sub = this._config.hide_subtitle ? "" : this._subtitle(a, mode, unavailable);
+      const roomWarning = {
+        send_failed: "Could not send the room temperature to the thermostat. Check the connection.",
+        input_unavailable: "The thermostat’s external temperature input is unavailable.",
+        invalid_input: "Check the external temperature input and its allowed range.",
+        sensor_unavailable: "No recent room reading. Showing the thermostat temperature.",
+      }[a.room_temperature_delivery];
 
       // The room is on the wrong side of a set point but the thermostat hasn't started yet.
       // Many thermostats report whole degrees and wait until the room is a bit past the set point,
@@ -1691,6 +1697,7 @@
             <button class="icon-btn ${mode === "off" ? "on" : ""}" data-action="power" title="${a.status === "window_open" ? "Close every window before turning on" : mode === "off" ? "Turn on" : "Turn off"}" aria-pressed="${mode === "off"}" ${unavailable || a.status === "window_open" || (mode !== "off" && !(a.hvac_modes || []).includes("off")) ? "disabled" : ""}>
               <ha-icon icon="mdi:power"></ha-icon></button>
           </div>
+          ${roomWarning ? `<div role="status" style="color:var(--warning-color);padding:4px 16px">${esc(roomWarning)}</div>` : ""}
           ${weekOpen && weekTop ? week : ""}
           ${top}
           ${message}
@@ -3127,16 +3134,21 @@
       this._peekFrame = 0;
     }
 
-    _maybeFetch() {
+    _historySource() {
       const a = this.stateObj?.attributes;
-      if (!a || !a.source_entity || this._fetching) return;
-      const src = this._hass.states[a.source_entity];
+      return a?.room_temperature_sensor ? this._config.entity : a?.source_entity;
+    }
+
+    _maybeFetch() {
+      const source = this._historySource();
+      if (!source || this._fetching) return;
+      const src = this._hass.states[source];
       const changed = src && src.last_updated !== this._srcUpdated;
       const age = Date.now() - (this._fetchedAt || 0);
       // After a failed load there's no _hist: wait before asking again instead of retrying on every update.
       if (((!this._hist || this._histErr) && age > 30e3) || age > 5 * 60e3 || (changed && age > 60e3)) {
         this._srcUpdated = src?.last_updated;
-        this._fetch(a.source_entity);
+        this._fetch(source);
       }
     }
 
@@ -3167,7 +3179,7 @@
       this._hours = hours;
       this._loading = true; // keep the current chart, dimmed, until the new window arrives
       this._render();
-      const src = this.stateObj?.attributes?.source_entity;
+      const src = this._historySource();
       if (src && !this._fetching) this._fetch(src);
     }
 
@@ -3367,7 +3379,7 @@
         nextError = err?.message || String(err);
       }
       this._fetching = false;
-      const wanted = this.stateObj?.attributes?.source_entity;
+      const wanted = this._historySource();
       const requestChanged = entity !== this._config.entity || hours !== this._hoursNow() || wanted !== source || outdoorId !== this._outdoorId();
       if (requestChanged) {
         // Another timeframe or entity was picked while this one loaded. Discard the old result
@@ -3390,7 +3402,7 @@
     _chart() {
       const h = this._hist;
       this._drawn = null; // what the legend lists; set once something is drawn
-      const source = this.stateObj?.attributes?.source_entity;
+      const source = this._historySource();
       if (h && (h.entity !== this._config.entity || h.source !== source)) {
         return this._chartBox(`<div class="empty">Loading history…</div>`);
       }

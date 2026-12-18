@@ -960,16 +960,57 @@ async def test_external_temperature(hass: HomeAssistant, entry: MockConfigEntry,
     })
     await hass.async_block_till_done()
     assert [dict(c.data) for c in calls] == [{"entity_id": target, "value": 20}]
+    controller = entry.runtime_data
+    def attrs_now():
+        return hass.states.get(controller.climate_entity_id).attributes
+
+    assert attrs_now()["temperature_source"] == sensor
+    assert attrs_now()["room_temperature_delivery"] == "sent"
+    assert attrs_now()["current_temperature"] == (20 if controller._unit() == "°C" else 68)
     for state in ("unknown", "unavailable", "nan", "300", "70"):
         hass.states.async_set(sensor, state, attrs)
         await hass.async_block_till_done()
     assert [c.data["value"] for c in calls] == [20, 21.1]
+    expected = 21.1 if controller._unit() == "°C" else 70
+    assert attrs_now()["current_temperature"] == pytest.approx(expected, abs=0.1)
+    assert controller.health.last_temp == pytest.approx(expected, abs=0.1)
     for minutes in (5, 31):
         freezer.tick(timedelta(minutes=minutes))
         async_fire_time_changed(hass, dt_util.utcnow())
         await hass.async_block_till_done()
         assert len(calls) == 3
+    assert attrs_now()["temperature_source"] == SOURCE
+    assert attrs_now()["room_temperature_delivery"] == "sensor_unavailable"
+    assert attrs_now()["current_temperature"] == 69
     assert await hass.config_entries.async_unload(entry.entry_id)
     hass.states.async_set(sensor, "72", attrs)
     await hass.async_block_till_done()
     assert len(calls) == 3
+
+
+async def test_room_reading_during_gateway_failure(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    from homeassistant.exceptions import HomeAssistantError
+
+    async def timeout(call):
+        raise HomeAssistantError("Gateway timeout")
+
+    hass.services.async_register("number", "set_value", timeout)
+    sensor, target = "sensor.room", "number.external"
+    attrs = {"unit_of_measurement": hass.config.units.temperature_unit, "device_class": "temperature"}
+    hass.states.async_set(sensor, "76", attrs)
+    hass.states.async_set(target, "unknown", {**attrs, "min": -50, "max": 100, "step": 0.1})
+    hass.config_entries.async_update_entry(entry, options={
+        "room_temperature_sensor": sensor, "external_temperature_input": target
+    })
+    await hass.async_block_till_done()
+    controller = entry.runtime_data
+    assert controller.room_status == "send_failed"
+    assert hass.states.get(controller.climate_entity_id).attributes["current_temperature"] == 76
+    assert controller._pick_mode() == "cool"
+    hass.services.async_remove("number", "set_value")
+    calls = async_mock_service(hass, "number", "set_value")
+    hass.states.async_set(sensor, "65", attrs)
+    await hass.async_block_till_done()
+    assert controller.room_status == "sent"
+    assert calls[-1].data["value"] == 65
+    assert controller._pick_mode() == "heat"

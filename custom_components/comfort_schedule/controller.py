@@ -89,6 +89,7 @@ from .const import (
     CONF_SUGGESTIONS,
     CONF_TREND_DROP,
     CONF_WRONG_WAY,
+    CONF_ROOM_SENSOR,
     CONF_WINDOWS,
     CONF_WINDOW_DELAY,
     CONF_WINDOW_OPEN_DELAY,
@@ -242,6 +243,8 @@ class ComfortController:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
         self.entry = entry
+        self.room_sensor = entry.options.get(CONF_ROOM_SENSOR)
+        self.room_status = "pending"
         self.source: str = entry.data[CONF_CLIMATE]
         self.climate_entity_id: str | None = None  # set by our climate entity
         self.week: Week = []
@@ -563,6 +566,18 @@ class ComfortController:
 
     def source_state(self) -> State | None:
         return self.hass.states.get(self.source)
+
+    def room_temperature(self) -> float | None:
+        if not self.room_sensor:
+            return None
+        from .room_temperature import reading
+
+        return reading(self.hass, self.room_sensor, self._unit())
+
+    def current_temperature(self, state: State | None) -> float | None:
+        if (value := self.room_temperature()) is not None:
+            return value
+        return _as_float(state.attributes.get(ATTR_CURRENT_TEMPERATURE)) if state else None
 
     def outdoor_temp(self) -> float | None:
         """Outdoor temperature from a sensor, or a weather entity's temperature."""
@@ -2232,7 +2247,7 @@ class ComfortController:
             return block, change_at  # once started, stay started until the block begins
         minutes = (change_at - dt_util.utcnow()).total_seconds() / 60
         state = self.source_state()
-        temp = _as_float(state.attributes.get(ATTR_CURRENT_TEMPERATURE)) if state else None
+        temp = self.current_temperature(state) if state else None
         if minutes > cap or temp is None or state is None:
             return None, None
         mode = HVACMode.HEAT_COOL if self.emulating else state.state
@@ -2496,7 +2511,7 @@ class ComfortController:
         """Heat or Cool to start Heat/Cool emulation in."""
         state = self.source_state()
         current = state.state if state else None
-        temp = _as_float(state.attributes.get(ATTR_CURRENT_TEMPERATURE)) if state else None
+        temp = self.current_temperature(state) if state else None
         heat, cool = self.setpoints()
         if temp is None:
             return current if current in (HVACMode.HEAT, HVACMode.COOL) else HVACMode.HEAT
@@ -2549,7 +2564,7 @@ class ComfortController:
         state = self.source_state()
         if state is None or state.state not in (HVACMode.HEAT, HVACMode.COOL):
             return False
-        temp = _as_float(state.attributes.get(ATTR_CURRENT_TEMPERATURE))
+        temp = self.current_temperature(state)
         if temp is None:
             return False
         now = dt_util.utcnow()

@@ -6,7 +6,6 @@ from typing import Any
 
 from homeassistant.components.climate import (
     ATTR_CURRENT_HUMIDITY,
-    ATTR_CURRENT_TEMPERATURE,
     ATTR_FAN_MODE,
     ATTR_FAN_MODES,
     ATTR_HVAC_ACTION,
@@ -146,7 +145,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
 
     @property
     def native_current_temperature(self) -> float | None:
-        return self._attrs.get(ATTR_CURRENT_TEMPERATURE)
+        return self.controller.current_temperature(self.controller.source_state())
 
     @property
     def current_humidity(self) -> float | None:
@@ -208,6 +207,11 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
         next_period = self._period_dict(nxt[1]) if nxt else None
         attrs: dict[str, Any] = {
             "source_entity": c.source,
+            **({
+                "room_temperature_sensor": c.room_sensor,
+                "temperature_source": c.room_sensor if c.room_temperature() is not None else c.source,
+                "room_temperature_delivery": c.room_status,
+            } if c.room_sensor else {}),
             "schedule_enabled": c.schedule_enabled,
             "heat_setpoint": heat,
             "cooling_enabled": c.cooling_enabled,

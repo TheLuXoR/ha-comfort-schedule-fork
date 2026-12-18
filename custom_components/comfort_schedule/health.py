@@ -7,7 +7,6 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.climate import (
-    ATTR_CURRENT_TEMPERATURE,
     ATTR_HVAC_ACTION,
     ATTR_TARGET_TEMP_HIGH,
     ATTR_TARGET_TEMP_LOW,
@@ -149,7 +148,7 @@ class HealthMonitor:
         action = state.attributes.get(ATTR_HVAC_ACTION)
         if action == HVACAction.COOLING and not self._c.cooling_enabled:
             action = None
-        temp = _as_float(state.attributes.get(ATTR_CURRENT_TEMPERATURE))
+        temp = self._c.current_temperature(state)
         if temp is not None:
             self.last_temp = temp
         attrs = state.attributes
