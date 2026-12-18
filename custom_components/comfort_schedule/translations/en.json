@@ -166,12 +166,16 @@
             }
           },
           "thermostats": {
-            "name": "More thermostats",
-            "description": "Run other thermostats on this schedule.",
+            "name": "Thermostats",
+            "description": "Send a room temperature to the main thermostat or add followers.",
             "data": {
+              "room_temperature_sensor": "Room temperature sensor",
+              "external_temperature_input": "External temperature input on the main thermostat",
               "follower_entities": "Also set these thermostats"
             },
             "data_description": {
+              "room_temperature_sensor": "Optional. Select both fields to enable, clear both to disable.",
+              "external_temperature_input": "Only select the external measurement input, never a set point or calibration offset.",
               "follower_entities": "They get the same set points and mode. After saving, you can give each one an offset. Health and runtime are tracked on the main thermostat only."
             }
           }
@@ -189,6 +193,8 @@
     "error": {
       "away_setpoints": "Set the required away temperature set points to use presence.",
       "fallback_out_of_range": "The Off fallback must be within the thermostat's temperature range.",
+      "temperature_device": "Select the external temperature input of the main thermostat.",
+      "temperature_pair": "Select both a room sensor and an external temperature input, or clear both.",
       "window_off_required": "Window contacts need an Off fallback because at least one controlled thermostat has no native Off mode."
     }
   },

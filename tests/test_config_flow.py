@@ -451,3 +451,41 @@ async def test_reconfigure_aborts_when_another_entry_has_the_thermostat(hass: Ho
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"climate_entity": "climate.attic"})
     assert result["type"] is FlowResultType.ABORT and result["reason"] == "already_configured"
     assert entry.unique_id == SOURCE and entry.data["climate_entity"] == SOURCE
+
+
+async def test_external_temperature_options(hass: HomeAssistant, thermostat: str) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=SOURCE, data={"climate_entity": SOURCE})
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    pair = {"room_temperature_sensor": "sensor.room"}
+    result = await hass.config_entries.options.async_configure(result["flow_id"], _sections(thermostats=pair))
+    assert result["errors"]["base"] == "temperature_pair"
+    pair["external_temperature_input"] = "number.external"
+    result = await hass.config_entries.options.async_configure(result["flow_id"], _sections(thermostats=pair))
+    assert result["data"].items() >= pair.items()
+
+
+async def test_external_temperature_device(hass: HomeAssistant) -> None:
+    from custom_components.comfort_schedule.config_flow import valid_input
+
+    registry = er.async_get(hass)
+    from homeassistant.helpers import device_registry as dr
+
+    entry = MockConfigEntry(domain="shelly")
+    entry.add_to_hass(hass)
+    devices = {
+        room: dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={("shelly", room)}
+        ).id
+        for room in ("living", "bath")
+    }
+    climate = registry.async_get_or_create("climate", "shelly", "trv", device_id=devices["living"])
+    for device, key, expected in (
+        ("living", "external_temperature", True),
+        ("bath", "external_temperature", False),
+        ("living", "offset", False),
+    ):
+        number = registry.async_get_or_create(
+            "number", "shelly", device + key, device_id=devices[device], translation_key=key
+        )
+        assert valid_input(hass, climate.entity_id, number.entity_id) is expected

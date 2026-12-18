@@ -81,6 +81,8 @@ from .const import (
     CONF_SUGGESTIONS,
     CONF_TREND_DROP,
     CONF_WRONG_WAY,
+    CONF_ROOM_SENSOR,
+    CONF_TRV_INPUT,
     CONF_WINDOWS,
     CONF_WINDOW_DELAY,
     CONF_WINDOW_OPEN_DELAY,
@@ -384,6 +386,16 @@ def flatten(user_input: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def valid_input(hass, source: str, target: str) -> bool:
+    """Reject other devices and unrelated Shelly temperature controls."""
+    registry = er.async_get(hass)
+    climate = registry.async_get(source)
+    number = registry.async_get(target)
+    if climate and climate.device_id and (not number or climate.device_id != number.device_id):
+        return False
+    return not number or number.platform != "shelly" or number.translation_key == "external_temperature"
+
+
 class ComfortScheduleOptionsFlow(OptionsFlow):
     """Deadband, notifications, holds, health, Heat/Cool, presence, energy, learning, more thermostats."""
 
@@ -429,7 +441,13 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
             if source_state is not None:
                 low = _float(source_state.attributes.get(ATTR_MIN_TEMP), low)
                 high = _float(source_state.attributes.get(ATTR_MAX_TEMP), high)
-            if fallback_shown and fallback is not None and not _valid_number_between(fallback, low, high):
+            if bool(data.get(CONF_ROOM_SENSOR)) != bool(data.get(CONF_TRV_INPUT)):
+                errors["base"] = "temperature_pair"
+            elif data.get(CONF_TRV_INPUT) and not valid_input(
+                self.hass, self.config_entry.data[CONF_CLIMATE], data[CONF_TRV_INPUT]
+            ):
+                errors["base"] = "temperature_device"
+            elif fallback_shown and fallback is not None and not _valid_number_between(fallback, low, high):
                 errors[CONF_OFF_FALLBACK] = "fallback_out_of_range"
             elif data.get(CONF_WINDOWS) and fallback_shown and fallback is None:
                 errors[CONF_OFF_FALLBACK] = "window_off_required"
@@ -544,6 +562,12 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                 ),
                 vol.Required("thermostats"): group(
                     {
+                        opt(CONF_ROOM_SENSOR): EntitySelector(
+                            EntitySelectorConfig(domain="sensor", device_class="temperature")
+                        ),
+                        opt(CONF_TRV_INPUT): EntitySelector(
+                            EntitySelectorConfig(domain="number", device_class="temperature")
+                        ),
                         opt(CONF_FOLLOWERS): EntitySelector(
                             EntitySelectorConfig(
                                 domain="climate",

@@ -114,7 +114,7 @@ Needs Home Assistant 2026.9 or later.
 2. **Settings › Devices & services › Add integration › Comfort Schedule.** Pick the thermostat and say whether the system provides cooling. For heating-only devices that have Heat but no Off mode (including some Shelly thermostats), an optional low fallback temperature provides a virtual Off state. Cooling systems then choose their minimum heat/cool gap (3°F / 1.5°C is a good start).
 3. The schedule starts as one period a day at the current set points. Press **Edit** on the schedule card to build your week.
 
-Add the integration once per thermostat, or put several thermostats on one schedule with **More thermostats** in the options.
+Add the integration once per thermostat, or put several thermostats on one schedule with **Thermostats** in the options.
 
 To move a schedule to a replacement thermostat, open the integration's menu and choose **Reconfigure**: the schedule and options stay, and what was learned about the old thermostat's modes is dropped.
 
@@ -153,7 +153,9 @@ To move a schedule to a replacement thermostat, open the integration's menu and 
 | | Cold snap: when the forecast low reaches | none (off) | Needs a weather entity as the outdoor temperature. |
 | | Cold snap: keep heat within this of the warmest heat | 3°F / 1.5°C | |
 | | Suggest schedule changes | on | |
-| More thermostats | Also set these thermostats | none | They get the same set points and mode. |
+| Thermostats | Room temperature sensor | none | A temperature sensor in the room. |
+| | External temperature input | none | The main TRV's writable external measurement (for example Shelly BLU TRV External temperature). Never select a target or calibration offset. |
+| | Also set these thermostats | none | They get the same set points and mode. |
 | | Offset for each one | 0° | A second page after saving, e.g. -1° for an upstairs that runs warm. |
 
 ## What it adds
@@ -214,6 +216,7 @@ data:
 - **Windows.** Any selected contact reporting `on` immediately turns the main thermostat and its followers off, unless "Wait after a contact opens" is set: then heating and cooling carry on for that long, and the pause starts only if a contact is still open when it ends (the card shows "pausing in" with the time left; if every contact closes first, nothing was touched, and a second contact opening doesn't restart the wait). With the wait at 0, or while a pause is already in force or in its close delay, a contact that opens pauses at once. The schedule, holds, vacations and Away continue underneath, so the state that is current after the last window closes and the configured delay ends is restored (a mode or fan picked during the pause, or set by a block that began during it, is kept; if the thermostat is unavailable then, the restore waits until it is back). The thermostat card can skip only that delay, never an actually open window. Contact state and an active wait or delay carry over restarts.
 - **Early start** applies the next block's set points early, based on how fast the room has heated or cooled lately (at least 3 runs in 30 days, in similar weather if you have an outdoor sensor). With a weather entity as the outdoor temperature, "similar weather" is the hourly forecast's average until the block, so an evening about to turn cold starts sooner.
 - **Cold snap guard.** With a weather entity as the outdoor temperature and a cold snap temperature set, the hourly forecast is checked every 30 minutes. While the low in the next 24 hours is at or below it, each block's heat set point is kept within the cold snap setback (3°F by default) of the warmest heat set point of today and tomorrow: a 62°F night under a 70°F day becomes 67°F, so the house doesn't fall so far that the furnace can't catch up by morning. Holds, vacations and Away are left alone. The thermostat's `cold_snap` attribute shows the forecast low and whether it's on.
+- **External room temperature.** Under Configure → Thermostats select both the room sensor and the matching external temperature input. Clear both to stop. Use only one feed per TRV. Comfort Schedule sends the measured temperature at startup, on changes and every five minutes, converting units and rounding to the input step. It skips unavailable, out-of-range or invalid readings and readings not reported for over 30 minutes. The TRV controls when it falls back to its own sensor after updates stop. Check the device timeout before use. The schedule still controls the set point and the card still shows the temperature reported by the thermostat. Followers do not receive the measurement.
 - **More thermostats** get the same set points (plus their offset) and mode. Changes made on them directly are put back within 10 minutes. Health and runtime follow only the main thermostat.
 - **Health warnings** (all thresholds are in the options):
   - *No progress:* heating 45 min or cooling 60 min with less than 1° of progress, while the room is more than 1° from the set point. Variable-speed heat pumps and mini-splits can run for hours holding the room just short of it; that isn't flagged. If the set point is raised (or, for cooling, lowered) during a run that was holding the room at its set point, the time and progress are counted from that change.
