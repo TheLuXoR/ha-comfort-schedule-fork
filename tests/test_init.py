@@ -945,3 +945,31 @@ async def test_renamed_source_thermostat_is_followed(hass: HomeAssistant, entry:
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.data["climate_entity"] == "climate.hallway_main" and entry.unique_id == "climate.hallway_main"
+
+
+async def test_external_temperature(hass: HomeAssistant, entry: MockConfigEntry, freezer) -> None:
+    calls = async_mock_service(hass, "number", "set_value")
+    sensor, target = "sensor.room", "number.external"
+    attrs = {"unit_of_measurement": "°F", "device_class": "temperature"}
+    hass.states.async_set(sensor, "68", attrs)
+    hass.states.async_set(target, "unknown", {
+        "unit_of_measurement": "°C", "min": -20, "max": 50, "step": 0.1, "device_class": "temperature"
+    })
+    hass.config_entries.async_update_entry(entry, options={
+        "room_temperature_sensor": sensor, "external_temperature_input": target
+    })
+    await hass.async_block_till_done()
+    assert [dict(c.data) for c in calls] == [{"entity_id": target, "value": 20}]
+    for state in ("unknown", "unavailable", "nan", "300", "70"):
+        hass.states.async_set(sensor, state, attrs)
+        await hass.async_block_till_done()
+    assert [c.data["value"] for c in calls] == [20, 21.1]
+    for minutes in (5, 31):
+        freezer.tick(timedelta(minutes=minutes))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+        assert len(calls) == 3
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.states.async_set(sensor, "72", attrs)
+    await hass.async_block_till_done()
+    assert len(calls) == 3

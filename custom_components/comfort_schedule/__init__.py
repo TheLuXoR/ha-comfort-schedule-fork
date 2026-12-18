@@ -25,6 +25,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
+    CONF_ROOM_SENSOR,
     ATTR_COOL,
     ATTR_DURATION,
     ATTR_END,
@@ -79,6 +80,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComfortConfigEntry) -> b
     _async_register_services(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     controller.async_start()
+    if entry.options.get(CONF_ROOM_SENSOR):
+        from .room_temperature import async_start_forwarding
+
+        async_start_forwarding(hass, entry)
     entry.async_on_unload(controller.async_stop)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True

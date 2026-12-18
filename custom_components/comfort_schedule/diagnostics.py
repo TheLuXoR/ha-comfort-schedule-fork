@@ -8,10 +8,10 @@ from homeassistant.components.diagnostics import REDACTED, async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import ComfortConfigEntry
-from .const import CONF_AWAY_COOL, CONF_AWAY_HEAT, CONF_NOTIFY, CONF_PRESENCE, CONF_WINDOWS
+from .const import CONF_AWAY_COOL, CONF_AWAY_HEAT, CONF_NOTIFY, CONF_PRESENCE, CONF_ROOM_SENSOR, CONF_TRV_INPUT, CONF_WINDOWS
 from .schedule import week_to_json
 
-TO_REDACT = {CONF_PRESENCE, CONF_NOTIFY, CONF_WINDOWS, CONF_AWAY_HEAT, CONF_AWAY_COOL}
+TO_REDACT = {CONF_ROOM_SENSOR, CONF_TRV_INPUT, CONF_PRESENCE, CONF_NOTIFY, CONF_WINDOWS, CONF_AWAY_HEAT, CONF_AWAY_COOL}
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ComfortConfigEntry) -> dict[str, Any]:
